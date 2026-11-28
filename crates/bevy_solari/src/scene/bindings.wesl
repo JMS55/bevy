@@ -1,5 +1,5 @@
 import bevy_pbr::render::pbr_functions::calculate_tbn_mikktspace;
-import bevy_render::maths::{affine3_to_square, orthonormalize};
+import bevy_render::maths::affine3_to_square;
 
 enable wgpu_ray_query;
 enable wgpu_binding_array;
@@ -181,59 +181,50 @@ fn passes_alpha_test(candidate: RayIntersection) -> bool {
     return !resolve_triangle_data_full(candidate.instance_custom_data, candidate.primitive_index, barycentrics, vec3(0.0), 0.0).material.alpha_masked_out;
 }
 
-/// UV derivatives along the two axes of a texture footprint, as consumed by `textureSampleGrad`.
-/// Zero gradients sample mip 0.
-struct TextureGradients {
-    ddx: vec2<f32>,
-    ddy: vec2<f32>,
+/// The mip level of a ray cone's footprint at a hit, without the texture's own resolution (`sample_texture` adds it).
+/// `TEXTURE_LOD_MIP_0` samples mip 0.
+///
+/// Isotropic: a single level sampled with `textureSampleLevel`. An anisotropic footprint (`textureSampleGrad` along the
+/// axes of the cone's footprint ellipse) measured ~10% slower lighting in Bistro, for no visible difference with
+/// Bevy's default (non-anisotropic) sampler.
+struct TextureLod {
+    lod: f32,
 }
 
-fn sample_texture(id: u32, uv: vec2<f32>, gradients: TextureGradients) -> vec4<f32> {
-    return textureSampleGrad(textures[id], samplers[id], uv, gradients.ddx, gradients.ddy);
+const TEXTURE_LOD_MIP_0 = -1000.0f;
+
+fn sample_texture(id: u32, uv: vec2<f32>, texture_lod: TextureLod) -> vec4<f32> {
+    if texture_lod.lod <= TEXTURE_LOD_MIP_0 {
+        return textureSampleLevel(textures[id], samplers[id], uv, 0.0);
+    }
+    // Ray Tracing Gems chapter 20, equation 34: the texture's own resolution adds 0.5 * log2(width * height)
+    let size = vec2<f32>(textureDimensions(textures[id]));
+    return textureSampleLevel(textures[id], samplers[id], uv, max(texture_lod.lod + 0.5 * log2(size.x * size.y), 0.0));
 }
 
-/// UV gradients along the axes of the ellipse where a ray cone intersects a triangle, for anisotropic texture filtering.
+/// Isotropic mip level of a ray cone's footprint on a triangle, without the texture's own resolution.
 ///
-/// Improved Shader and Texture Level of Detail Using Ray Cones, Akenine-Moller et al. 2021, section 5 and listing 1.
-/// https://jcgt.org/published/0010/01/01
+/// Texture Level of Detail Strategies for Real-Time Ray Tracing, Ray Tracing Gems chapter 20, equation 34:
+/// 0.5 * log2(uv area / world area) + log2(cone width / |n . d|).
+/// https://doi.org/10.1007/978-1-4842-4427-2_20
 ///
-/// The ellipse axes are scaled to the full cone width rather than its radius, so that a camera ray picks the same
-/// mip level as the screen-space derivatives of rasterization would.
-fn ray_cone_texture_gradients(world_vertices: array<vec3<f32>, 3>, uvs: array<vec2<f32>, 3>, ray_direction: vec3<f32>, ray_cone_width: f32) -> TextureGradients {
+/// The cone width is its full width rather than its radius, so that a camera ray picks the same mip level as the
+/// screen-space derivatives of rasterization would.
+fn ray_cone_texture_lod(world_vertices: array<vec3<f32>, 3>, uvs: array<vec2<f32>, 3>, ray_direction: vec3<f32>, ray_cone_width: f32) -> TextureLod {
     if ray_cone_width == 0.0 {
-        return TextureGradients(vec2(0.0), vec2(0.0));
+        return TextureLod(TEXTURE_LOD_MIP_0);
     }
 
-    let e1 = world_vertices[1] - world_vertices[0];
-    let e2 = world_vertices[2] - world_vertices[0];
-    let face_normal_unnormalized = cross(e1, e2);
-    let double_area = length(face_normal_unnormalized);
-    if double_area == 0.0 {
-        return TextureGradients(vec2(0.0), vec2(0.0));
+    let face_normal_unnormalized = cross(world_vertices[1] - world_vertices[0], world_vertices[2] - world_vertices[0]);
+    let world_double_area = length(face_normal_unnormalized);
+    let uv_e1 = uvs[1] - uvs[0];
+    let uv_e2 = uvs[2] - uvs[0];
+    let uv_double_area = abs(uv_e1.x * uv_e2.y - uv_e1.y * uv_e2.x);
+    if world_double_area == 0.0 || uv_double_area == 0.0 {
+        return TextureLod(TEXTURE_LOD_MIP_0);
     }
-    let f = face_normal_unnormalized / double_area;
-
-    // Ellipse axes: the ray direction projected onto the triangle plane, and its perpendicular within that plane
-    var a1 = ray_direction - dot(f, ray_direction) * f;
-    if dot(a1, a1) < 1e-8 {
-        // The ray hits the triangle head on, so the footprint is a circle and any tangent works
-        a1 = orthonormalize(f)[0];
-    }
-    let p1 = a1 - dot(ray_direction, a1) * ray_direction;
-    a1 *= ray_cone_width / max(0.0001, length(p1));
-
-    var a2 = cross(f, a1);
-    let p2 = a2 - dot(ray_direction, a2) * ray_direction;
-    a2 *= ray_cone_width / max(0.0001, length(p2));
-
-    // Barycentrics are linear in position, so the change in barycentrics along an axis, (u1 - u, v1 - v)
-    // in the paper's notation, only depends on the axis itself
-    let inverse_double_area = 1.0 / double_area;
-    let barycentrics_delta1 = vec2(dot(f, cross(a1, e2)), dot(f, cross(e1, a1))) * inverse_double_area;
-    let barycentrics_delta2 = vec2(dot(f, cross(a2, e2)), dot(f, cross(e1, a2))) * inverse_double_area;
-
-    let uv_edges = mat2x2(uvs[1] - uvs[0], uvs[2] - uvs[0]);
-    return TextureGradients(uv_edges * barycentrics_delta1, uv_edges * barycentrics_delta2);
+    let NdotD = max(abs(dot(face_normal_unnormalized, ray_direction)) / world_double_area, 0.0001);
+    return TextureLod(0.5 * log2(uv_double_area / world_double_area) + log2(ray_cone_width / NdotD));
 }
 
 /// Approximate mean curvature of a triangle, averaged from the curvature along each of its edges.
@@ -289,20 +280,20 @@ struct ResolvedRayHitFull {
     barycentrics: vec3<f32>,
 }
 
-fn resolve_material(material: Material, uv: vec2<f32>, gradients: TextureGradients) -> ResolvedMaterial {
+fn resolve_material(material: Material, uv: vec2<f32>, texture_lod: TextureLod) -> ResolvedMaterial {
     var m: ResolvedMaterial;
 
     m.base_color = material.base_color.rgb;
     var alpha = material.alpha;
     if material.base_color_texture_id != TEXTURE_MAP_NONE {
-        let base_color = sample_texture(material.base_color_texture_id, uv, gradients);
+        let base_color = sample_texture(material.base_color_texture_id, uv, texture_lod);
         m.base_color *= base_color.rgb;
         alpha *= base_color.a;
     }
 
     m.emissive = material.emissive.rgb;
     if material.emissive_texture_id != TEXTURE_MAP_NONE {
-        m.emissive *= sample_texture(material.emissive_texture_id, uv, gradients).rgb;
+        m.emissive *= sample_texture(material.emissive_texture_id, uv, texture_lod).rgb;
     }
     // Ray hits already passed the alpha test at mip 0 during traversal, so this is not used to zero out their emission.
     // Filtered alpha can fall below the cutoff even when the hit point itself is opaque.
@@ -313,7 +304,7 @@ fn resolve_material(material: Material, uv: vec2<f32>, gradients: TextureGradien
     m.perceptual_roughness = material.perceptual_roughness;
     m.metallic = material.metallic;
     if material.metallic_roughness_texture_id != TEXTURE_MAP_NONE {
-        let metallic_roughness = sample_texture(material.metallic_roughness_texture_id, uv, gradients).rgb;
+        let metallic_roughness = sample_texture(material.metallic_roughness_texture_id, uv, texture_lod).rgb;
         m.perceptual_roughness *= metallic_roughness.g;
         m.metallic *= metallic_roughness.b;
     }
@@ -398,8 +389,11 @@ fn resolve_triangle_data_full(instance_id: u32, triangle_id: u32, barycentrics: 
     let mesh_uv = mat3x2(vertices[0].uv, vertices[1].uv, vertices[2].uv) * barycentrics;
     let uv = material.uv_transform * mesh_uv + material.uv_translation;
 
-    let mesh_uv_gradients = ray_cone_texture_gradients(world_vertices, array(vertices[0].uv, vertices[1].uv, vertices[2].uv), ray_direction, ray_cone_width);
-    let uv_gradients = TextureGradients(material.uv_transform * mesh_uv_gradients.ddx, material.uv_transform * mesh_uv_gradients.ddy);
+    var texture_lod = ray_cone_texture_lod(world_vertices, array(vertices[0].uv, vertices[1].uv, vertices[2].uv), ray_direction, ray_cone_width);
+    if texture_lod.lod > TEXTURE_LOD_MIP_0 {
+        // The material's UV transform scales UV area by its determinant
+        texture_lod.lod += 0.5 * log2(max(abs(determinant(material.uv_transform)), 1e-12));
+    }
 
     let transform_3x3 = mat3x3(transform[0].xyz, transform[1].xyz, transform[2].xyz);
 
@@ -427,7 +421,7 @@ fn resolve_triangle_data_full(instance_id: u32, triangle_id: u32, barycentrics: 
         let T = TBN[0];
         let B = TBN[1];
         let N = TBN[2];
-        var Nt = sample_texture(material.normal_map_texture_id, uv, uv_gradients).rgb * 2.0 - 1.0;
+        var Nt = sample_texture(material.normal_map_texture_id, uv, texture_lod).rgb * 2.0 - 1.0;
         if (material.flags & MATERIAL_FLAG_FLIP_NORMAL_MAP_Y) != 0u {
             Nt.y = -Nt.y;
         }
@@ -439,7 +433,7 @@ fn resolve_triangle_data_full(instance_id: u32, triangle_id: u32, barycentrics: 
     let triangle_edge1 = world_vertices[0] - world_vertices[2];
     let triangle_area = length(cross(triangle_edge0, triangle_edge1)) / 2.0;
 
-    let resolved_material = resolve_material(material, uv, uv_gradients);
+    let resolved_material = resolve_material(material, uv, texture_lod);
 
     return ResolvedRayHitFull(
         world_position,

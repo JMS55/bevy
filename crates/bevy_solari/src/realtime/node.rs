@@ -429,7 +429,12 @@ pub fn solari_lighting(
         pass.set_bind_group(2, bind_group_resolve_dlss_rr_textures, &[]);
     }
     pass.set_pipeline(initial_pipeline);
-    pass.dispatch_workgroups(dx, dy, 1);
+    if reuse_pipelines.is_some() {
+        pass.dispatch_workgroups(dx, dy, 1);
+    } else {
+        // no_restir.wesl's initial_and_shade uses 8x4 workgroups
+        pass.dispatch_workgroups(dx, solari_lighting_resources.view_size.y.div_ceil(4), 1);
+    }
 
     if let Some((temporal_pipeline, spatial_and_shade_pipeline)) = reuse_pipelines {
         pass.set_pipeline(temporal_pipeline);

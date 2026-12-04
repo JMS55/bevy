@@ -104,6 +104,74 @@ fn evaluate_brdf(
     return evaluate_diffuse_brdf(wo, wi, world_normal, material, F_ab) + evaluate_specular_brdf(wo, wi, world_normal, material, F_ab);
 }
 
+/// The parts of `evaluate_brdf` that only depend on the shading point, for evaluating the BRDF
+/// for many light directions (e.g. RIS over light candidates). `evaluate_brdf_with_context` gives
+/// the same result as `evaluate_brdf`, except that it skips the mirror specular delta lobe, which
+/// light sampling can't hit.
+struct BrdfEvalContext {
+    wo: vec3<f32>,
+    world_normal: vec3<f32>,
+    NdotV: f32,
+    /// rho.diffuse / PI
+    diffuse: vec3<f32>,
+    /// mix(F_dielectric * c_dielectric, F_metal * c_metal, metallic) = specular_a + specular_b * pow5(1 - LdotH),
+    /// where c is the multiscattering energy compensation
+    specular_a: vec3<f32>,
+    specular_b: vec3<f32>,
+    roughness: f32,
+    a2: f32,
+    /// The NdotV-only factor of lambdaV in V_SmithGGXCorrelated
+    lambda_v_sqrt: f32,
+    /// False for mirrors, whose specular lobe is a delta that light sampling can't hit
+    specular_enabled: bool,
+}
+
+fn brdf_eval_context(wo: vec3<f32>, world_normal: vec3<f32>, material: ResolvedMaterial, F_ab: vec2<f32>) -> BrdfEvalContext {
+    let NdotV = dot(world_normal, wo);
+    let F0_metal = material.base_color;
+    let F0_dielectric = calculate_F0_dielectric(vec3(material.reflectance));
+    let rho = lobe_reflectances(F0_metal, F0_dielectric, material, F_ab);
+    let multiscattering_factor = 1.0 / (F_ab.x + F_ab.y) - 1.0;
+    let c_metal = 1.0 + F0_metal * multiscattering_factor;
+    let c_dielectric = 1.0 + F0_dielectric * multiscattering_factor;
+    let specular_a = mix(c_dielectric * F0_dielectric, c_metal * F0_metal, material.metallic);
+    let specular_b = mix(c_dielectric * (1.0 - F0_dielectric), c_metal * (1.0 - F0_metal), material.metallic);
+    let a2 = material.roughness * material.roughness;
+    return BrdfEvalContext(
+        wo,
+        world_normal,
+        NdotV,
+        rho.diffuse / PI,
+        specular_a,
+        specular_b,
+        material.roughness,
+        a2,
+        sqrt((NdotV - a2 * NdotV) * NdotV + a2),
+        material.roughness > MIRROR_ROUGHNESS_THRESHOLD,
+    );
+}
+
+fn evaluate_brdf_with_context(ctx: BrdfEvalContext, wi: vec3<f32>) -> vec3<f32> {
+    let NdotL = dot(ctx.world_normal, wi);
+    if NdotL < 0.0001 || ctx.NdotV < 0.0001 { return vec3(0.0); }
+    var brdf = ctx.diffuse * NdotL;
+
+    if ctx.specular_enabled {
+        let H = normalize(wi + ctx.wo);
+        let NdotH = min(dot(ctx.world_normal, H), 1.0);
+        let LdotH = dot(wi, H);
+        if NdotH >= 0.0001 && LdotH >= 0.0001 {
+            let D = D_GGX(ctx.roughness, NdotH);
+            let lambdaV = NdotL * ctx.lambda_v_sqrt;
+            let lambdaL = ctx.NdotV * sqrt((NdotL - ctx.a2 * NdotL) * NdotL + ctx.a2);
+            let V = 0.5 / (lambdaV + lambdaL);
+            let s = pow5(saturate(1.0 - LdotH));
+            brdf += (D * V * NdotL) * (ctx.specular_a + ctx.specular_b * s);
+        }
+    }
+    return brdf;
+}
+
 fn evaluate_diffuse_brdf(wo: vec3<f32>, wi: vec3<f32>, world_normal: vec3<f32>, material: ResolvedMaterial, F_ab: vec2<f32>) -> vec3<f32> {
     let NdotL = dot(world_normal, wi);
     let NdotV = dot(world_normal, wo);

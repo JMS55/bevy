@@ -39,8 +39,16 @@ fn generate_directional_light_candidate(split: LightCandidateSplit, rng: ptr<fun
 }
 
 /// A local light candidate, from the light tiles. Only call this when `split.local > 0`.
-fn generate_local_light_candidate(split: LightCandidateSplit, light_tile_start: u32, rng: ptr<function, u32>) -> LightCandidate {
-    let tile_sample = light_tile_start + rand_range_u(1024u, rng);
+/// Candidate `i` takes the light tile slot `i` after a random `tile_offset`. The tile's samples are
+/// independent, so consecutive slots are as good as random ones (and never repeat), and they share
+/// cache lines.
+fn generate_local_light_candidate(split: LightCandidateSplit, light_tile_start: u32, tile_offset: u32, i: u32) -> LightCandidate {
+    let tile_sample = light_tile_start + ((tile_offset + i) & 1023u);
+    return local_light_candidate(split, tile_sample);
+}
+
+/// The local light candidate in a light tile slot.
+fn local_light_candidate(split: LightCandidateSplit, tile_sample: u32) -> LightCandidate {
     var resolved_light_sample = unpack_resolved_light_sample(light_tile_resolved_samples[tile_sample], view.exposure);
     resolved_light_sample.inverse_pdf *= f32(local_light_count()) / f32(split.local);
     return LightCandidate(LightSample(NULL_LIGHT_ID, 0u), tile_sample, resolved_light_sample);

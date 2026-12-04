@@ -1,8 +1,8 @@
 import bevy_core_pipeline::tonemapping::tonemapping_luminance as luminance;
 import bevy_pbr::render::utils::{rand_f, rand_range_u, sample_cosine_hemisphere};
 import bevy_render::maths::PI;
-import package::realtime::light_candidates::{generate_directional_light_candidate, generate_local_light_candidate, light_candidate_split, LightCandidate};
-import package::scene::sampling::{area_to_solid_angle_pdf, calculate_resolved_light_contribution, emissive_light_area_pdf, local_light_count, power_heuristic, trace_visibility, sample_environment_map_light};
+import package::realtime::light_candidates::{generate_directional_light_candidate, generate_local_light_candidate, light_candidate_split, local_light_candidate, LightCandidate, NO_LIGHT_TILE_SLOT};
+import package::scene::sampling::{area_to_solid_angle_pdf, calculate_resolved_light_contribution, emissive_light_area_pdf, local_light_count, power_heuristic, ResolvedLightSample, trace_visibility, sample_environment_map_light};
 import package::scene::bindings::{trace_ray, resolve_ray_hit_full, RAY_T_MIN};
 import package::realtime::world_cache_query::query_world_cache;
 import package::realtime::bindings::{
@@ -66,62 +66,68 @@ fn sample_random_light_ris(world_position: vec3<f32>, world_normal: vec3<f32>, w
     var workgroup_rng = (workgroup_id.x * 5782582u) + workgroup_id.y;
     let light_tile_start = rand_range_u(128u, &workgroup_rng) * 1024u;
 
-    var ris: WorldCacheLightRisState;
+    // Only the winner's light tile slot (or its directional candidate's RNG state) is kept, and
+    // the winner is resolved again after the loop.
+    var weight_sum = 0.0;
+    var selected_target_function = 0.0;
+    var selected_light_tile_slot = NO_LIGHT_TILE_SLOT;
+    var selected_directional_rng = 0u;
     for (var i = 0u; i < split.directional; i++) {
-        add_world_cache_light_ris_candidate(&ris, generate_directional_light_candidate(split, rng), world_position, world_normal, rng);
+        let candidate_rng = *rng;
+        let candidate = generate_directional_light_candidate(split, rng);
+        let target_function = world_cache_light_target_function(candidate.resolved_light_sample, world_position, world_normal);
+        let resampling_weight = target_function.x * target_function.y;
+        weight_sum += resampling_weight;
+        if rand_f(rng) * weight_sum < resampling_weight {
+            selected_target_function = target_function.x;
+            selected_light_tile_slot = NO_LIGHT_TILE_SLOT;
+            selected_directional_rng = candidate_rng;
+        }
     }
+    let tile_offset = rand_range_u(1024u, rng);
     for (var i = 0u; i < split.local; i++) {
-        add_world_cache_light_ris_candidate(&ris, generate_local_light_candidate(split, light_tile_start, rng), world_position, world_normal, rng);
-    }
-
-    var unbiased_contribution_weight = 0.0;
-    if any(ris.selected_sample_radiance != vec3(0.0)) {
-        let inverse_target_function = select(0.0, 1.0 / ris.selected_sample_target_function, ris.selected_sample_target_function > 0.0);
-        unbiased_contribution_weight = ris.weight_sum * inverse_target_function;
-
-        unbiased_contribution_weight *= trace_visibility(world_position + (world_normal * RAY_T_MIN), ris.selected_sample_world_position, WORLD_CACHE_RAY_FLAG);
-
-        let light_distance = distance(ris.selected_sample_world_position.xyz, world_position);
-        let gi_ray_can_hit_light = ris.selected_brdf_rays_can_hit && light_distance < constants.world_cache_max_gi_ray_distance;
-        if gi_ray_can_hit_light && ris.selected_inverse_solid_angle_pdf > 0.0 {
-            let p_nee_strategy = 1.0 / ris.selected_inverse_solid_angle_pdf;
-            let p_brdf_at_nee = saturate(dot(world_normal, ris.selected_wi)) / PI;
-            let nee_mis_weight = power_heuristic(p_nee_strategy, p_brdf_at_nee);
-            unbiased_contribution_weight *= nee_mis_weight;
+        let candidate = generate_local_light_candidate(split, light_tile_start, tile_offset, i);
+        let target_function = world_cache_light_target_function(candidate.resolved_light_sample, world_position, world_normal);
+        let resampling_weight = target_function.x * target_function.y;
+        weight_sum += resampling_weight;
+        if rand_f(rng) * weight_sum < resampling_weight {
+            selected_target_function = target_function.x;
+            selected_light_tile_slot = candidate.light_tile_slot;
         }
     }
 
-    return ris.selected_sample_radiance * unbiased_contribution_weight;
-}
+    if selected_target_function <= 0.0 { return vec3(0.0); }
 
-struct WorldCacheLightRisState {
-    weight_sum: f32,
-    selected_sample_radiance: vec3<f32>,
-    selected_sample_target_function: f32,
-    selected_sample_world_position: vec4<f32>,
-    selected_wi: vec3<f32>,
-    selected_inverse_solid_angle_pdf: f32,
-    selected_brdf_rays_can_hit: bool,
-}
-
-fn add_world_cache_light_ris_candidate(ris: ptr<function, WorldCacheLightRisState>, candidate: LightCandidate, world_position: vec3<f32>, world_normal: vec3<f32>, rng: ptr<function, u32>) {
-    let resolved_light_sample = candidate.resolved_light_sample;
-    let light_contribution = calculate_resolved_light_contribution(resolved_light_sample, world_position, world_normal);
-
-    let contribution = light_contribution.radiance * saturate(dot(light_contribution.wi, world_normal));
-    let target_function = luminance(contribution);
-    let resampling_weight = target_function * light_contribution.inverse_pdf;
-
-    (*ris).weight_sum += resampling_weight;
-
-    if rand_f(rng) * (*ris).weight_sum < resampling_weight {
-        (*ris).selected_sample_radiance = contribution;
-        (*ris).selected_sample_target_function = target_function;
-        (*ris).selected_sample_world_position = resolved_light_sample.world_position;
-        (*ris).selected_wi = light_contribution.wi;
-        (*ris).selected_inverse_solid_angle_pdf = light_contribution.inverse_solid_angle_pdf;
-        (*ris).selected_brdf_rays_can_hit = light_contribution.brdf_rays_can_hit;
+    var selected: LightCandidate;
+    if selected_light_tile_slot == NO_LIGHT_TILE_SLOT {
+        var directional_rng = selected_directional_rng;
+        selected = generate_directional_light_candidate(split, &directional_rng);
+    } else {
+        selected = local_light_candidate(split, selected_light_tile_slot);
     }
+    let light_contribution = calculate_resolved_light_contribution(selected.resolved_light_sample, world_position, world_normal);
+    let contribution = light_contribution.radiance * saturate(dot(light_contribution.wi, world_normal));
+
+    var unbiased_contribution_weight = weight_sum / selected_target_function;
+    unbiased_contribution_weight *= trace_visibility(world_position + (world_normal * RAY_T_MIN), selected.resolved_light_sample.world_position, WORLD_CACHE_RAY_FLAG);
+
+    let light_distance = distance(selected.resolved_light_sample.world_position.xyz, world_position);
+    let gi_ray_can_hit_light = light_contribution.brdf_rays_can_hit && light_distance < constants.world_cache_max_gi_ray_distance;
+    if gi_ray_can_hit_light && light_contribution.inverse_solid_angle_pdf > 0.0 {
+        let p_nee_strategy = 1.0 / light_contribution.inverse_solid_angle_pdf;
+        let p_brdf_at_nee = saturate(dot(world_normal, light_contribution.wi)) / PI;
+        let nee_mis_weight = power_heuristic(p_nee_strategy, p_brdf_at_nee);
+        unbiased_contribution_weight *= nee_mis_weight;
+    }
+
+    return contribution * unbiased_contribution_weight;
+}
+
+/// x: target function, y: inverse pdf of the candidate
+fn world_cache_light_target_function(resolved_light_sample: ResolvedLightSample, world_position: vec3<f32>, world_normal: vec3<f32>) -> vec2<f32> {
+    let light_contribution = calculate_resolved_light_contribution(resolved_light_sample, world_position, world_normal);
+    let contribution = light_contribution.radiance * saturate(dot(light_contribution.wi, world_normal));
+    return vec2(luminance(contribution), light_contribution.inverse_pdf);
 }
 
 fn trace_gi_ray(world_position: vec3<f32>, world_normal: vec3<f32>, cell_index: u32, rng: ptr<function, u32>) -> vec3<f32> {

@@ -1,6 +1,7 @@
 use super::{
     prepare::{
         SolariLightingResources, LIGHT_TILE_BLOCKS, WORLD_CACHE_ACTIVE_CELLS_COUNT_OFFSET,
+        WORLD_CACHE_TERMINATE_STATS_OFFSET,
         WORLD_CACHE_SIZE,
     },
     SolariLighting,
@@ -492,6 +493,13 @@ pub fn solari_lighting(
 
     world_cache_span.end(command_encoder);
 
+    if experiment.terminate_stats {
+        command_encoder.clear_buffer(
+            &s.world_cache,
+            WORLD_CACHE_TERMINATE_STATS_OFFSET,
+            Some(8 * size_of::<u32>() as u64),
+        );
+    }
     let lighting_span = diagnostics.time_span(command_encoder, "solari_lighting/lighting");
 
     // Per-pixel ray generation launch: 8x8 tiles of 64 consecutive launch ids with TILE_SWIZZLE
@@ -570,6 +578,26 @@ pub fn solari_lighting(
         ),
         "solari_lighting/world_cache_active_cells_count",
     );
+    if experiment.terminate_stats {
+        const NAMES: [&str; 8] = [
+            "solari_lighting/terminate_stats_0",
+            "solari_lighting/terminate_stats_1",
+            "solari_lighting/terminate_stats_2",
+            "solari_lighting/terminate_stats_3",
+            "solari_lighting/terminate_stats_4",
+            "solari_lighting/terminate_stats_5",
+            "solari_lighting/terminate_stats_6",
+            "solari_lighting/terminate_stats_7",
+        ];
+        for (i, name) in NAMES.into_iter().enumerate() {
+            let offset = WORLD_CACHE_TERMINATE_STATS_OFFSET + (i * size_of::<u32>()) as u64;
+            diagnostics.record_u32(
+                ctx.command_encoder(),
+                &s.world_cache.slice(offset..offset + size_of::<u32>() as u64),
+                name,
+            );
+        }
+    }
 }
 
 /// Initializes the Solari lighting pipelines at render startup.

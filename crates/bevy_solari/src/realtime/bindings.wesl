@@ -106,4 +106,7 @@ struct WorldCache {
     active_cell_indices: array<u32, constants::WORLD_CACHE_SIZE>,
     active_cells_count: u32,
     update_window_start: u32,
+    /// `terminate_stats` variant only: [hint * 2 + path ended] for the `terminate` hint (0-3) and the
+    /// `terminate_exact` hint (4-7), counted at every lighting pass hit. Cleared each frame.
+    terminate_stats: array<atomic<u32>, 8>,
 }

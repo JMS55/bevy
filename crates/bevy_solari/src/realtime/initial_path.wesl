@@ -9,6 +9,8 @@ import package::scene::sampling::{calculate_resolved_light_contribution, isinf, 
 import package::scene::bindings::{MIRROR_ROUGHNESS_THRESHOLD, RAY_T_MAX, RAY_T_MIN, ResolvedMaterial, ResolvedRayHitFull};
 import package::scene::shading_ray::trace_shading_ray;
 import package::realtime::world_cache_query::{get_cell_size, query_world_cache, WORLD_CACHE_CELL_LIFETIME};
+@if(TERMINATE_STATS) import package::realtime::world_cache_query::cache_terminates_at_hit;
+@if(TERMINATE_STATS) import package::realtime::bindings::world_cache;
 import package::scene::ray_cone::{RayCone, ray_cone_apply_curvature, ray_cone_apply_roughness, ray_cone_from_camera, ray_cone_propagate};
 
 @if(DLSS_RR_GUIDE_BUFFERS)
@@ -115,9 +117,12 @@ fn generate_initial_path(world_position: vec3<f32>, world_normal: vec3<f32>, mat
         var next_bounce = evaluate_and_sample_brdf(path.wo, path.normal, path.material, F_ab, rng);
         if next_bounce.pdf == 0.0 { break; }
         var ray_cone = ray_cone_apply_roughness(path.ray_cone, path.material.roughness, next_bounce.diffuse_selected, bounce == 0u);
-        // Bit 2: terminate_into_cache will likely end the path at this hit (wide lobe or last bounce)
-        let likely_terminates = 1.0 / next_bounce.pdf >= CACHE_TERMINATION_MIN_SOLID_ANGLE || bounce == constants.max_bounces - 1u;
-        let path_bits = select(0u, 1u, bounce == 0u) | select(0u, 2u, next_bounce.diffuse_selected) | select(0u, 4u, likely_terminates);
+        // Bit 2: terminate_into_cache will likely end the path at this hit (wide lobe or last bounce).
+        // Bit 3: only if its hit checks pass (wide lobe, not the last bounce).
+        let last_bounce = bounce == constants.max_bounces - 1u;
+        let wide_lobe = 1.0 / next_bounce.pdf >= CACHE_TERMINATION_MIN_SOLID_ANGLE;
+        let likely_terminates = wide_lobe || last_bounce;
+        let path_bits = select(0u, 1u, bounce == 0u) | select(0u, 2u, next_bounce.diffuse_selected) | select(0u, 4u, likely_terminates) | select(0u, 8u, wide_lobe && !last_bounce);
 
         // LEAN_LIVE_STATE: everything below that needs only pre-hit data is computed before the trace,
         // so path.normal, path.wo, path.material and F_ab are dead across it (SER spills every value
@@ -290,7 +295,10 @@ fn generate_initial_path(world_position: vec3<f32>, world_normal: vec3<f32>, mat
         }
 
         // Try terminating into the world cache
-        if terminate_into_cache(&path, ray, ray_hit, p_brdf, bounce, rng) {
+        let terminated = terminate_into_cache(&path, ray, ray_hit, p_brdf, bounce, rng);
+        @if(TERMINATE_STATS)
+        record_terminate_stats(path_bits, ray.front_face, ray.t, ray_hit.world_position, terminated || bounce == constants.max_bounces - 1u);
+        if terminated {
             break;
         }
 
@@ -561,6 +569,20 @@ fn generate_environment_map_light_candidate(
         let L_at_reconnection = (*path).throughput_past_first_hit * next_bounce.throughput * environment_map_light_radiance;
         resample_reconnection_candidate(path, L_at_reconnection, rng);
     }
+}
+
+/// `terminate_stats` variant: [hint * 2 + path ended at this hit] for `terminate` (0-3) and
+/// `terminate_exact` (4-7). Same logic as `terminate_exact_hint` in shading_ray.wesl.
+@if(TERMINATE_STATS)
+fn record_terminate_stats(path_bits: u32, front_face: bool, t: f32, hit_position: vec3<f32>, ended: bool) {
+    let hint = (path_bits & 4u) != 0u;
+    var exact = !front_face || hint;
+    if front_face && (path_bits & 8u) != 0u {
+        exact = cache_terminates_at_hit(true, t, hit_position, view.world_position);
+    }
+    let e = select(0u, 1u, ended);
+    atomicAdd(&world_cache.terminate_stats[select(0u, 2u, hint) + e], 1u);
+    atomicAdd(&world_cache.terminate_stats[4u + select(0u, 2u, exact) + e], 1u);
 }
 
 fn terminate_into_cache(

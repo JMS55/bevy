@@ -18,7 +18,7 @@ use bevy_render::{
     view::{ViewTarget, ViewUniform, ViewUniformOffset, ViewUniforms},
 };
 use bevy_platform::collections::HashMap;
-use bevy_shader::Shader;
+use bevy_shader::{Shader, ShaderDefVal};
 use bevy_utils::default;
 
 /// Resource holding the pathtracer pipeline configuration.
@@ -51,7 +51,14 @@ pub fn prepare_pathtracer_pipelines(
             pipelines.bind_group_layout.clone(),
         ],
         shader: pipelines.shader.clone(),
-        shader_defs: experiment.shader_defs(false),
+        // REORDER_TERMINATE_EXACT and TERMINATE_STATS read the realtime world cache bindings
+        shader_defs: experiment
+            .shader_defs(false)
+            .into_iter()
+            .filter(|def| {
+                !matches!(def, ShaderDefVal::Bool(name, _) if name == "REORDER_TERMINATE_EXACT" || name == "TERMINATE_STATS")
+            })
+            .collect(),
         ray_generation_entry_point: "pathtrace".into(),
         miss_entry_point: "miss".into(),
         hit_groups: experiment.hit_groups(),

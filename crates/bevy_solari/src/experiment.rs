@@ -27,7 +27,10 @@
 //! - `reorder=<mode>`: reorder hint. `material` (default), `hitmiss`, `hitobject` (no user hint),
 //!   `path` (material + path state bits), `resolved` (reorder after resolving the surface, by
 //!   roughness/metallic/emissive), `terminate` (1 bit: the path likely terminates at this hit, as
-//!   in RTXPT), `material_terminate` (material, then the terminate bit), `none` (never reorder).
+//!   in RTXPT), `material_terminate` (material, then the terminate bit), `terminate_exact` (the
+//!   terminate bit, plus the checks `terminate_into_cache` makes after the hit: a ray too short to
+//!   leave its cache cell continues, a back face ends the path, as does a miss), `none` (never
+//!   reorder).
 //! - `bits=<n>`: number of reorder hint bits (default 16).
 //! - `reorder_first`: only reorder the first bounce of a path.
 //! - `reorder_hits`: only hits reorder; misses skip `reorderThread` (as in RTXPT).
@@ -45,6 +48,9 @@
 //!   is warp-sized. Not with `swizzle`.
 //! - `probe`: measurement only. No SER, plus a `traceRay` where SER would reorder, so Nsight's ray
 //!   tracing live state view can report what is live there (see solari_variants/README.md).
+//! - `terminate_stats`: measurement only. Counts, at every hit of the lighting pass, how the
+//!   `terminate` and `terminate_exact` hints compare with whether the path really ended there
+//!   (diagnostics `solari_lighting/terminate_stats_<i>`, see the README).
 //!
 //! BLAS flags are fixed when BLASes are built, so `SOLARI_NO_DUPLICATE_ANY_HIT=1` (sets
 //! `NO_DUPLICATE_ANY_HIT_INVOCATION` on alpha-masked geometry) is a startup-only switch.
@@ -78,6 +84,7 @@ pub struct SolariExperiment {
     pub pack_live_state: bool,
     pub pack_more: bool,
     pub workgroup_8x4: bool,
+    pub terminate_stats: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -88,6 +95,7 @@ pub enum ReorderMode {
     Path,
     Resolved,
     Terminate,
+    TerminateExact,
     MaterialTerminate,
     None,
 }
@@ -114,6 +122,7 @@ impl Default for SolariExperiment {
             pack_live_state: false,
             pack_more: false,
             workgroup_8x4: false,
+            terminate_stats: false,
         }
     }
 }
@@ -151,6 +160,7 @@ impl SolariExperiment {
                 "reorder_hits" => variant.reorder_hits_only = true,
                 "lean" => variant.lean_live_state = true,
                 "probe" => variant.live_state_probe = true,
+                "terminate_stats" => variant.terminate_stats = true,
                 "pack" => {
                     variant.pack_live_state = true;
                     variant.lean_live_state = true;
@@ -170,6 +180,7 @@ impl SolariExperiment {
                             "path" => ReorderMode::Path,
                             "resolved" => ReorderMode::Resolved,
                             "terminate" => ReorderMode::Terminate,
+                            "terminate_exact" => ReorderMode::TerminateExact,
                             "material_terminate" => ReorderMode::MaterialTerminate,
                             "none" => ReorderMode::None,
                             _ => return Err(format!("unknown reorder mode {mode:?}")),
@@ -213,6 +224,9 @@ impl SolariExperiment {
         if self.pack_more {
             defs.push("PACK_MORE".into());
         }
+        if self.terminate_stats {
+            defs.push("TERMINATE_STATS".into());
+        }
         if compute {
             defs.push("COMPUTE_ENTRY".into());
             defs.push("NO_SER".into());
@@ -240,6 +254,10 @@ impl SolariExperiment {
             ReorderMode::Path => flag(true, "REORDER_PATH"),
             ReorderMode::Resolved => flag(true, "REORDER_RESOLVED"),
             ReorderMode::Terminate => flag(true, "REORDER_TERMINATE"),
+            ReorderMode::TerminateExact => {
+                flag(true, "REORDER_TERMINATE");
+                flag(true, "REORDER_TERMINATE_EXACT");
+            }
             ReorderMode::MaterialTerminate => flag(true, "REORDER_MATERIAL_TERMINATE"),
             ReorderMode::None => flag(true, "REORDER_NONE"),
         }

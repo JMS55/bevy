@@ -111,6 +111,19 @@ fn get_cell_size(world_position: vec3<f32>, view_position: vec3<f32>, rng: ptr<f
     return constants.world_cache_position_base_cell_size * exp2(lod);
 }
 
+/// `get_cell_size` without the random LOD dither (for reorder hints and stats, which only need an
+/// estimate).
+fn world_cache_cell_size_no_jitter(world_position: vec3<f32>, view_position: vec3<f32>) -> f32 {
+    let camera_distance = distance(view_position, world_position) / constants.world_cache_position_lod_scale;
+    return constants.world_cache_position_base_cell_size * exp2(floor(log2(1.0 + camera_distance)));
+}
+
+/// The checks `terminate_into_cache` makes once a wide-lobe ray has hit: a back face ends the path (any
+/// back face here: double-sided needs the material), and the ray must leave its cache cell.
+fn cache_terminates_at_hit(front_face: bool, t: f32, hit_position: vec3<f32>, view_position: vec3<f32>) -> bool {
+    return !front_face || t > sqrt(3.0) * world_cache_cell_size_no_jitter(hit_position, view_position);
+}
+
 fn quantize_position(world_position: vec3<f32>, quantization_factor: f32) -> vec3<f32> {
     return floor(world_position / quantization_factor + 0.0001);
 }

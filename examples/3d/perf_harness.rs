@@ -248,7 +248,8 @@ fn perf_drive(
     let start = state.frozen.unwrap() + std::time::Duration::from_secs_f64(warmup);
     for diagnostic in diagnostics.iter() {
         let path = diagnostic.path().as_str();
-        if !path.ends_with("/elapsed_gpu") {
+        // also the `terminate_stats` variant's per-frame counters
+        if !path.ends_with("/elapsed_gpu") && !path.contains("/terminate_stats_") {
             continue;
         }
         let seen = *state.last_seen.get(path).unwrap_or(&start);

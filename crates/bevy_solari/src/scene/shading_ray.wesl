@@ -25,6 +25,8 @@
 import package::scene::bindings::{tlas, material_ids, trace_ray, passes_alpha_test, resolve_ray_hit_full, resolve_ray_hit_full_at, ResolvedRayHitFull, RAY_NO_CULL};
 import package::scene::sampling::sample_environment_map_light;
 import package::scene::ray_cone::{RayCone, ray_cone_propagate};
+@if(REORDER_TERMINATE_EXACT) import package::realtime::bindings::view;
+@if(REORDER_TERMINATE_EXACT) import package::realtime::world_cache_query::cache_terminates_at_hit;
 
 enable wgpu_ray_query;
 enable wgpu_ray_tracing_pipeline;
@@ -81,8 +83,21 @@ fn shading_miss(payload: ShadingPayload, ray_direction: vec3<f32>) -> ShadingPay
 }
 
 /// `path_bits`: caller path state. Bit 0: first bounce. Bit 1: diffuse lobe sampled. Bit 2: the path
-/// likely terminates at this hit.
+/// likely terminates at this hit. Bit 3: it terminates only if `terminate_into_cache`'s hit checks pass
+/// (a wide lobe, not the last bounce).
 const PATH_BIT_TERMINATES = 4u;
+const PATH_BIT_CACHE_CHECKS = 8u;
+
+/// `reorder=terminate_exact`: the terminate bit with the hit known. A miss and a back face end the
+/// path; a wide-lobe ray ends it only if it leaves its cache cell.
+@if(REORDER_TERMINATE_EXACT)
+fn terminate_exact_hint(intersection: RayIntersection, ray_origin: vec3<f32>, ray_direction: vec3<f32>, path_bits: u32) -> u32 {
+    if intersection.kind == RAY_QUERY_INTERSECTION_NONE || !intersection.front_face { return 1u; }
+    if (path_bits & PATH_BIT_TERMINATES) == 0u { return 0u; }
+    if (path_bits & PATH_BIT_CACHE_CHECKS) == 0u { return 1u; }
+    let hit_position = ray_origin + ray_direction * intersection.t;
+    return select(0u, 1u, cache_terminates_at_hit(true, intersection.t, hit_position, view.world_position));
+}
 
 /// Groups threads before shading.
 fn reorder_hint(intersection: RayIntersection, path_bits: u32) -> u32 {
@@ -180,7 +195,9 @@ fn trace_shading_ray(ray_origin: vec3<f32>, ray_direction: vec3<f32>, ray_t_min:
                 @if(REORDER_HIT_OBJECT) {
                     reorderThread(&hit);
                 } @else {
-                    @if(REORDER_TERMINATE) {
+                    @if(REORDER_TERMINATE_EXACT) {
+                        reorderThread(&hit, terminate_exact_hint(result.ray, ray_origin, ray_direction, path_bits), 1u);
+                    } @elif(REORDER_TERMINATE) {
                         reorderThread(&hit, reorder_hint(result.ray, path_bits), 1u);
                     } @else {
                         reorderThread(&hit, reorder_hint(result.ray, path_bits), constants::REORDER_BITS);

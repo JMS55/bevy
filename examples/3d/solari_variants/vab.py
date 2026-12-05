@@ -37,7 +37,7 @@ def rows(label):
     if not os.path.exists(csvp):
         return []
     with open(csvp, newline="") as f:
-        return [r for r in csv.reader(f) if r and r[0] == label]
+        return [r for r in csv.reader(f) if len(r) >= 3 and r[0] == label]
 
 
 def write(path, text):

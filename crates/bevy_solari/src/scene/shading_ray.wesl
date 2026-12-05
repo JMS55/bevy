@@ -15,17 +15,16 @@
 //! - `REORDER_FIRST_BOUNCE_ONLY`: only reorder when `bounce == 0`.
 //! - `REORDER_HITS_ONLY`: misses skip `reorderThread` (RTXPT shades misses inline, unsorted).
 //! - `LEAN_LIVE_STATE`: read the intersection back from the hit object after reordering.
-//! - `PACK_LIVE_STATE`: carry the ray direction across the reorder octahedral-packed into a u32 and
-//!   return the unpacked copy (`ShadingRay::direction`) for the caller to use, and zero `result` per
-//!   call so the previous call's hit isn't carried around the caller's bounce loop.
+//! - `PACK_LIVE_STATE`: read the ray direction back from the hit object after reordering instead of
+//!   keeping it live across the reorder, return it (`ShadingRay::direction`) for the caller to use,
+//!   and zero `result` per call so the previous call's hit isn't carried around the caller's bounce
+//!   loop.
 //! - `LIVE_STATE_PROBE`: measurement only, `NO_SER` plus a `traceRay` where SER would reorder.
 //! - `COMPUTE_ENTRY`: the pipeline is a compute pipeline; implies `NO_SER`.
 
 import package::scene::bindings::{tlas, material_ids, trace_ray, passes_alpha_test, resolve_ray_hit_full, resolve_ray_hit_full_at, ResolvedRayHitFull, RAY_NO_CULL};
 import package::scene::sampling::sample_environment_map_light;
 import package::scene::ray_cone::{RayCone, ray_cone_propagate};
-@if(PACK_LIVE_STATE)
-import bevy_render::utils::{octahedral_decode, octahedral_encode};
 
 enable wgpu_ray_query;
 enable wgpu_ray_tracing_pipeline;
@@ -56,7 +55,7 @@ struct ShadingRay {
     ray: RayIntersection,
     hit: ResolvedRayHitFull,
     miss_radiance: vec3<f32>,
-    /// PACK_LIVE_STATE: the ray direction, unpacked after the reorder (lossy, ~1e-4 rad)
+    /// PACK_LIVE_STATE: the ray direction, read back from the hit object after the reorder
     @if(PACK_LIVE_STATE) direction: vec3<f32>,
 }
 
@@ -160,10 +159,8 @@ fn trace_shading_ray(ray_origin: vec3<f32>, ray_direction: vec3<f32>, ray_t_min:
         }
         result.ray = hitObjectGetIntersection(&hit);
 
-        // PACK_LIVE_STATE: only the packed direction crosses the reorder
+        // PACK_LIVE_STATE: the direction doesn't cross the reorder, it's read back from the hit object
         var direction = ray_direction;
-        @if(PACK_LIVE_STATE)
-        let packed_direction = pack2x16unorm(octahedral_encode(ray_direction));
 
         var reorder = true;
         @if(REORDER_FIRST_BOUNCE_ONLY) {
@@ -194,7 +191,8 @@ fn trace_shading_ray(ray_origin: vec3<f32>, ray_direction: vec3<f32>, ray_t_min:
         result.ray = hitObjectGetIntersection(&hit);
 
         @if(PACK_LIVE_STATE) {
-            direction = octahedral_decode(unpack2x16unorm(packed_direction));
+            // Hits and misses both record the ray (a query without a hit is recorded as a miss)
+            direction = hitObjectGetWorldRayDirection(&hit);
             result.direction = direction;
         }
 

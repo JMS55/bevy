@@ -454,6 +454,14 @@ pub const BUILTIN_FUNCTION_NAMES: &[&str] = &[
     #[cfg(feature = "naga-ext")]
     "hitObjectGetIntersection",
     #[cfg(feature = "naga-ext")]
+    "hitObjectGetWorldRayOrigin",
+    #[cfg(feature = "naga-ext")]
+    "hitObjectGetWorldRayDirection",
+    #[cfg(feature = "naga-ext")]
+    "hitObjectGetRayTMin",
+    #[cfg(feature = "naga-ext")]
+    "hitObjectGetRayFlags",
+    #[cfg(feature = "naga-ext")]
     "reorderThread",
     // : any hit (patched naga)
     #[cfg(feature = "naga-ext")]

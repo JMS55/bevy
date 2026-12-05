@@ -35,7 +35,8 @@
 //!   and read the intersection back from the hit object after reordering.
 //! - `pack`: `lean`, plus keep the primary surface (x1) out of the state live across the trace
 //!   (bounce-0 reuse tests computed before it, rare PSR branches reload the G-buffer), and pack the
-//!   path state across it: f16 throughputs, rgb9e5 radiance, octahedral normals, snorm16 PSR rotor.
+//!   path state across it: f16 throughputs, rgb9e5 radiance, snorm16 PSR rotor; the ray direction is
+//!   read back from the hit object. Without ReSTIR only: with ReSTIR it is just `lean`.
 //!   Lossy, but only in rounding.
 //! - `wg8x4`: 8x4 pixel "workgroups" (the light tile is picked per workgroup) instead of 8x8, so one
 //!   is warp-sized. Not with `swizzle`.

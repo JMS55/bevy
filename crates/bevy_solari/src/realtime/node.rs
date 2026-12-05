@@ -763,7 +763,16 @@ impl SolariLightingPipelines {
                 }
             }
             shader_defs.extend_from_slice(&extra_shader_defs);
-            shader_defs.extend(experiment.shader_defs(stage == Stage::Compute));
+            let mut experiment_defs = experiment.shader_defs(stage == Stage::Compute);
+            // pack's state packing is non-ReSTIR only: with ReSTIR it stores x1_brdf and the
+            // throughput divided by it as f16, which overflow on glossy floors (Zero-Day blows out
+            // on the 5080 once reorderThread forces the round trip). ReSTIR keeps lean.
+            if restir {
+                experiment_defs.retain(
+                    |def| !matches!(def, ShaderDefVal::Bool(name, _) if name == "PACK_LIVE_STATE"),
+                );
+            }
+            shader_defs.extend(experiment_defs);
             if experiment.compute_world_cache {
                 shader_defs.push("WORLD_CACHE_UPDATE_COMPUTE".into());
             }

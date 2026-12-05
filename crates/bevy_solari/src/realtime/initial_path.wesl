@@ -109,6 +109,23 @@ fn generate_initial_path(world_position: vec3<f32>, world_normal: vec3<f32>, mat
         // Bit 2: terminate_into_cache will likely end the path at this hit (wide lobe or last bounce)
         let likely_terminates = 1.0 / next_bounce.pdf >= CACHE_TERMINATION_MIN_SOLID_ANGLE || bounce == constants.max_bounces - 1u;
         let path_bits = select(0u, 1u, bounce == 0u) | select(0u, 2u, next_bounce.diffuse_selected) | select(0u, 4u, likely_terminates);
+
+        // LEAN_LIVE_STATE: everything below that needs only pre-hit data is computed before the trace,
+        // so path.normal, path.wo, path.material and F_ab are dead across it (SER spills every value
+        // live across reorderThread).
+        @if(LEAN_LIVE_STATE)
+        let p_nee = nee_probability(path.material);
+        @if(LEAN_LIVE_STATE && RESTIR)
+        if bounce == 0u {
+            path.x1_brdf = evaluate_brdf(wo, next_bounce.wi, world_normal, material, primary_F_ab);
+        }
+        @if(LEAN_LIVE_STATE && DLSS_RR_GUIDE_BUFFERS)
+        var psr_reflectance = vec3(0.0);
+        @if(LEAN_LIVE_STATE && DLSS_RR_GUIDE_BUFFERS)
+        if !psr.finished && !next_bounce.diffuse_selected {
+            psr_reflectance = psr_bounce_reflectance(path.wo, next_bounce.wi, path.normal, path.material, F_ab, isinf(next_bounce.pdf));
+        }
+
         let shading_ray = trace_shading_ray(path.ray_origin, next_bounce.wi, RAY_T_MIN, RAY_T_MAX, RAY_FLAG_NONE, ray_cone, path_bits, bounce);
         let ray = shading_ray.ray;
 
@@ -120,7 +137,7 @@ fn generate_initial_path(world_position: vec3<f32>, world_normal: vec3<f32>, mat
 
             let environment_map_light_radiance = shading_ray.miss_radiance;
             @if(RESTIR) {
-                generate_environment_map_light_candidate(&path, next_bounce, environment_map_light_radiance, primary_F_ab, bounce, rng);
+                generate_environment_map_light_candidate(&path, next_bounce, environment_map_light_radiance, primary_F_ab, material.perceptual_roughness, world_position + (world_normal * RAY_T_MIN), bounce, rng);
             } @else {
                 path.radiance += path.throughput_past_first_hit * next_bounce.throughput * environment_map_light_radiance;
             }
@@ -138,7 +155,11 @@ fn generate_initial_path(world_position: vec3<f32>, world_normal: vec3<f32>, mat
                 // Took the non-specular lobe, so not a mirror reflection. Keep the guide-buffer defaults.
                 psr.finished = true;
             } else {
-                psr.throughput *= psr_bounce_reflectance(path.wo, next_bounce.wi, path.normal, path.material, F_ab, isinf(p_brdf));
+                @if(LEAN_LIVE_STATE) {
+                    psr.throughput *= psr_reflectance;
+                } @else {
+                    psr.throughput *= psr_bounce_reflectance(path.wo, next_bounce.wi, path.normal, path.material, F_ab, isinf(p_brdf));
+                }
                 psr.reflection_length += ray.t;
 
                 if !primary_surface_glossy(material) && is_delta_mirror(ray_hit.material) {
@@ -157,6 +178,7 @@ fn generate_initial_path(world_position: vec3<f32>, world_normal: vec3<f32>, mat
                 path.x2_position = ray_hit.world_position;
                 path.x2_normal = ray_hit.world_normal;
 
+                @if(!LEAN_LIVE_STATE)
                 path.x1_brdf = evaluate_brdf(wo, next_bounce.wi, world_normal, material, primary_F_ab);
 
                 path.x2_reusable = reconnection_reusable(ray.t, p_brdf, next_bounce.wi, next_bounce.diffuse_selected, ray_hit, world_position, material.perceptual_roughness, primary_NdotV);
@@ -177,7 +199,9 @@ fn generate_initial_path(world_position: vec3<f32>, world_normal: vec3<f32>, mat
 
         // Resample emissive hits
         if any(ray_hit.material.emissive > vec3(0.0)) && dot(ray_hit.world_normal, -next_bounce.wi) > 0.0 {
-            generate_emissive_candidate(&path, ray_hit, next_bounce.wi, p_brdf, ray.t, di_samples, bounce, rng);
+            @if(!LEAN_LIVE_STATE)
+            let p_nee = nee_probability(path.material);
+            generate_emissive_candidate(&path, ray_hit, next_bounce.wi, p_brdf, p_nee, ray.t, di_samples, bounce, rng);
         }
 
         // Try terminating into the world cache
@@ -362,6 +386,7 @@ fn generate_emissive_candidate(
     ray_hit: ResolvedRayHitFull,
     wi: vec3<f32>,
     p_brdf: f32,
+    p_nee: f32,
     ray_t: f32,
     di_samples: u32,
     bounce: u32,
@@ -370,7 +395,6 @@ fn generate_emissive_candidate(
     let NdotV_hit = max(dot(ray_hit.world_normal, -wi), 0.0001);
     let area_pdf = 1.0 / (f32(local_light_count()) * f32(ray_hit.triangle_count) * ray_hit.triangle_area);
     let p_light = area_pdf * ray_t * ray_t / NdotV_hit;
-    let p_nee = nee_probability((*path).material);
     let emissive_mis_weight = power_heuristic(p_brdf, p_light * p_nee * f32(di_samples));
 
     @if(RESTIR) {
@@ -408,6 +432,8 @@ fn generate_environment_map_light_candidate(
     next_bounce: EvaluateAndSampleBrdfResult,
     environment_map_light_radiance: vec3<f32>,
     primary_F_ab: vec2<f32>,
+    x1_perceptual_roughness: f32,
+    x1_ray_origin: vec3<f32>,
     bounce: u32,
     rng: ptr<function, u32>,
 ) {
@@ -415,7 +441,8 @@ fn generate_environment_map_light_candidate(
 
     if bounce == 0u {
         // Bounce 0: Candidate is the sky direction
-        if !x1_lobe_reusable(next_bounce.pdf, next_bounce.diffuse_selected, (*path).material.perceptual_roughness) {
+        // At bounce 0 the path vertex is x1, so x1_* equal the path's material and ray origin
+        if !x1_lobe_reusable(next_bounce.pdf, next_bounce.diffuse_selected, x1_perceptual_roughness) {
             (*path).radiance += next_bounce.throughput * environment_map_light_radiance;
             return;
         }
@@ -425,6 +452,9 @@ fn generate_environment_map_light_candidate(
         //
         // TODO: Once the environment map light is a proper LightSource that we sample during NEE,
         // store this as a LightSample instead.
+        @if(LEAN_LIVE_STATE)
+        let x1_brdf = (*path).x1_brdf;
+        @if(!LEAN_LIVE_STATE)
         let x1_brdf = evaluate_brdf((*path).wo, next_bounce.wi, (*path).normal, (*path).material, primary_F_ab);
         let target_function = luminance(x1_brdf * environment_map_light_radiance);
         let resampling_weight = luminance(next_bounce.throughput * environment_map_light_radiance);
@@ -432,7 +462,7 @@ fn generate_environment_map_light_candidate(
         (*path).weight_sum += resampling_weight;
         if rand_f(rng) * (*path).weight_sum < resampling_weight {
             (*path).reservoir.light_sample = LightSample(NULL_LIGHT_ID, 0u);
-            (*path).reservoir.sample_point_world_position = (*path).ray_origin + next_bounce.wi * RAY_T_MAX;
+            (*path).reservoir.sample_point_world_position = x1_ray_origin + next_bounce.wi * RAY_T_MAX;
             (*path).reservoir.sample_point_world_normal = octahedral_encode(-next_bounce.wi);
             (*path).reservoir.radiance = environment_map_light_radiance;
             (*path).selected_target_function = target_function;

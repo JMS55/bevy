@@ -111,6 +111,7 @@ generation.
 | `reorder=terminate` | RTXPT's hint: 1 bit, "the path likely terminates at this hit" (wide BRDF lobe or last bounce) |
 | `reorder=material_terminate` | material id, then the terminate bit as the lowest bit (RTXPT sorts by per-material shader id, then that bit) |
 | `reorder_hits` | misses skip `reorderThread`, as in RTXPT (it shades misses inline, unsorted) |
+| `lean` | shrink the state live across `reorderThread`: hoist hit-independent work (PSR reflectance, emissive NEE probability, bounce-0 x1 BRDF) above the trace and read the intersection back from the hit object after reordering. Lossless |
 
 Restrictions: `noser` can't be combined with `anyhit`, `ch` or `miss`. The parser rejects those
 combinations, and a rejected spec is logged as `perf: bad variant`.

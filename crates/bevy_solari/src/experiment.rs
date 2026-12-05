@@ -29,6 +29,8 @@
 //! - `bits=<n>`: number of reorder hint bits (default 16).
 //! - `reorder_first`: only reorder the first bounce of a path.
 //! - `reorder_hits`: only hits reorder; misses skip `reorderThread` (as in RTXPT).
+//! - `lean`: shrink the state live across `reorderThread`: hoist hit-independent work above the trace
+//!   and read the intersection back from the hit object after reordering.
 //!
 //! BLAS flags are fixed when BLASes are built, so `SOLARI_NO_DUPLICATE_ANY_HIT=1` (sets
 //! `NO_DUPLICATE_ANY_HIT_INVOCATION` on alpha-masked geometry) is a startup-only switch.
@@ -56,6 +58,7 @@ pub struct SolariExperiment {
     pub reorder_bits: u32,
     pub reorder_first_bounce_only: bool,
     pub reorder_hits_only: bool,
+    pub lean_live_state: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -86,6 +89,7 @@ impl Default for SolariExperiment {
             reorder_bits: 16,
             reorder_first_bounce_only: false,
             reorder_hits_only: false,
+            lean_live_state: false,
         }
     }
 }
@@ -120,6 +124,7 @@ impl SolariExperiment {
                 "swizzle" => variant.tile_swizzle = true,
                 "reorder_first" => variant.reorder_first_bounce_only = true,
                 "reorder_hits" => variant.reorder_hits_only = true,
+                "lean" => variant.lean_live_state = true,
                 _ => {
                     if let Some(mode) = flag.strip_prefix("reorder=") {
                         variant.reorder = match mode {
@@ -160,6 +165,9 @@ impl SolariExperiment {
     /// can't use hit objects.
     pub fn shader_defs(&self, compute: bool) -> Vec<ShaderDefVal> {
         let mut defs = vec![ShaderDefVal::UInt("REORDER_BITS".into(), self.reorder_bits)];
+        if self.lean_live_state {
+            defs.push("LEAN_LIVE_STATE".into());
+        }
         if compute {
             defs.push("COMPUTE_ENTRY".into());
             defs.push("NO_SER".into());

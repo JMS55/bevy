@@ -14,6 +14,7 @@
 //!   `REORDER_NONE`. `constants::REORDER_BITS` hint bits.
 //! - `REORDER_FIRST_BOUNCE_ONLY`: only reorder when `bounce == 0`.
 //! - `REORDER_HITS_ONLY`: misses skip `reorderThread` (RTXPT shades misses inline, unsorted).
+//! - `LEAN_LIVE_STATE`: read the intersection back from the hit object after reordering.
 //! - `COMPUTE_ENTRY`: the pipeline is a compute pipeline; implies `NO_SER`.
 
 import package::scene::bindings::{tlas, material_ids, trace_ray, passes_alpha_test, resolve_ray_hit_full, resolve_ray_hit_full_at, ResolvedRayHitFull, RAY_NO_CULL};
@@ -165,6 +166,11 @@ fn trace_shading_ray(ray_origin: vec3<f32>, ray_direction: vec3<f32>, ray_t_min:
             }
         }
 
+        // LEAN_LIVE_STATE: read the intersection again from the reordered hit object instead of
+        // keeping it live across the reorder
+        @if(LEAN_LIVE_STATE)
+        result.ray = hitObjectGetIntersection(&hit);
+
         @if(SHADING_PAYLOAD) {
             @if(CLOSEST_HIT_SHADING) {
                 shading_payload.ray_cone = ray_cone;
@@ -186,7 +192,7 @@ fn trace_shading_ray(ray_origin: vec3<f32>, ray_direction: vec3<f32>, ray_t_min:
             }
         }
 
-        // Reorder after resolving the surface, by its properties
+        // Reorder after resolving the surface, by its properties (keeps result live across the reorder)
         @if(REORDER_RESOLVED) {
             if reorder {
                 reorderThread(&hit, resolved_reorder_hint(result), 6u);

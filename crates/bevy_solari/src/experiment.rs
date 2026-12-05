@@ -18,6 +18,8 @@
 //!   which is the only one with an any hit stage. Otherwise every instance uses one hit group.
 //! - `compute_reuse`: ReSTIR temporal and spatial passes as compute pipelines (they trace only
 //!   visibility rays) instead of ray generation.
+//! - `compute_lighting`: without ReSTIR, `initial_and_shade` as a compute pipeline with ray queries
+//!   and 8x4 workgroups (as the compute-only version) instead of ray generation.
 //! - `compute_wc`: world cache update as a compute pipeline with ray queries.
 //! - `wc_alphatest`: alpha test world cache rays (overrides `SolariLighting::world_cache_force_opaque`).
 //! - `swizzle`: launch per-pixel ray generation as (64, 8x8 tile count), so consecutive launch ids
@@ -60,6 +62,7 @@ pub struct SolariExperiment {
     pub hit_groups: bool,
     pub compute_reuse: bool,
     pub compute_world_cache: bool,
+    pub compute_lighting: bool,
     pub world_cache_alpha_test: bool,
     pub tile_swizzle: bool,
     pub reorder: ReorderMode,
@@ -94,6 +97,7 @@ impl Default for SolariExperiment {
             hit_groups: false,
             compute_reuse: false,
             compute_world_cache: false,
+            compute_lighting: false,
             world_cache_alpha_test: false,
             tile_swizzle: false,
             reorder: ReorderMode::Material,
@@ -134,6 +138,7 @@ impl SolariExperiment {
                 "hitgroups" => variant.hit_groups = true,
                 "compute_reuse" => variant.compute_reuse = true,
                 "compute_wc" => variant.compute_world_cache = true,
+                "compute_lighting" => variant.compute_lighting = true,
                 "wc_alphatest" => variant.world_cache_alpha_test = true,
                 "swizzle" => variant.tile_swizzle = true,
                 "reorder_first" => variant.reorder_first_bounce_only = true,

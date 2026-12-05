@@ -80,17 +80,17 @@ struct PipelineSet {
 }
 
 struct RestirPipelines {
-    initial: CachedRayTracingPipelineId,
+    initial: StagePipelineId,
     #[cfg(all(feature = "dlss", not(feature = "force_disable_dlss")))]
-    initial_with_psr: CachedRayTracingPipelineId,
+    initial_with_psr: StagePipelineId,
     temporal: StagePipelineId,
     spatial_and_shade: StagePipelineId,
 }
 
 struct NoRestirPipelines {
-    initial_and_shade: CachedRayTracingPipelineId,
+    initial_and_shade: StagePipelineId,
     #[cfg(all(feature = "dlss", not(feature = "force_disable_dlss")))]
-    initial_and_shade_with_psr: CachedRayTracingPipelineId,
+    initial_and_shade_with_psr: StagePipelineId,
 }
 
 /// A pass that an experiment variant runs either as a compute or as a ray tracing pipeline.
@@ -258,7 +258,7 @@ pub fn solari_lighting(
             .get_compute_pipeline(set.compact_world_cache_write_active_cells_pipeline),
         update_world_cache_pipeline_id.get(&pipeline_cache),
         pipeline_cache.get_compute_pipeline(set.presample_light_tiles_pipeline),
-        pipeline_cache.get_ray_tracing_pipeline(initial_pipeline_id),
+        initial_pipeline_id.get(&pipeline_cache),
         &scene_bindings.bind_group,
         view_prepass_textures.deferred_view(),
         view_prepass_textures.depth_only_view(),
@@ -502,6 +502,22 @@ pub fn solari_lighting(
     };
     let bind_group_1 = bind_group_restir.as_ref().unwrap_or(&bind_group);
 
+    // compute_lighting: no_restir.wesl's compute initial_and_shade uses 8x4 workgroups
+    if let StagePipeline::Compute(initial_pipeline) = initial_pipeline {
+        let mut pass = command_encoder.begin_compute_pass(&ComputePassDescriptor {
+            label: Some("solari_lighting_lighting"),
+            timestamp_writes: None,
+        });
+        pass.set_bind_group(0, scene_bind_group, &[]);
+        pass.set_bind_group(1, bind_group_1, &view_offsets);
+        #[cfg(all(feature = "dlss", not(feature = "force_disable_dlss")))]
+        if let Some(bind_group_resolve_dlss_rr_textures) = &bind_group_resolve_dlss_rr_textures {
+            pass.set_bind_group(2, bind_group_resolve_dlss_rr_textures, &[]);
+        }
+        pass.set_pipeline(initial_pipeline);
+        pass.dispatch_workgroups(dx, view_height.div_ceil(4), 1);
+    }
+
     let mut pass = command_encoder.begin_ray_tracing_pass(&RayTracingPassDescriptor {
         label: Some("solari_lighting_lighting"),
     });
@@ -511,8 +527,10 @@ pub fn solari_lighting(
     if let Some(bind_group_resolve_dlss_rr_textures) = &bind_group_resolve_dlss_rr_textures {
         pass.set_bind_group(2, bind_group_resolve_dlss_rr_textures, &[]);
     }
-    pass.set_pipeline(initial_pipeline);
-    pass.trace_rays(launch_x, launch_y, 1);
+    if let StagePipeline::RayTracing(initial_pipeline) = initial_pipeline {
+        pass.set_pipeline(initial_pipeline);
+        pass.trace_rays(launch_x, launch_y, 1);
+    }
 
     let mut compute_reuse = Vec::new();
     if let Some((temporal_pipeline, spatial_and_shade_pipeline)) = reuse_pipelines {
@@ -834,6 +852,11 @@ impl SolariLightingPipelines {
         } else {
             Stage::RayTracing
         };
+        let lighting_stage = if experiment.compute_lighting {
+            Stage::Compute
+        } else {
+            Stage::RayTracing
+        };
         let shaders = &self.shaders;
 
         PipelineSet {
@@ -899,23 +922,23 @@ impl SolariLightingPipelines {
                 vec![],
             ),
             restir: RestirPipelines {
-                initial: create_ray_tracing_pipeline(
+                initial: StagePipelineId::RayTracing(create_ray_tracing_pipeline(
                     "solari_lighting_restir_initial_pipeline",
                     "initial",
                     &shaders.restir,
                     true,
                     ExtraBindGroup::None,
                     vec![],
-                ),
+                )),
                 #[cfg(all(feature = "dlss", not(feature = "force_disable_dlss")))]
-                initial_with_psr: create_ray_tracing_pipeline(
+                initial_with_psr: StagePipelineId::RayTracing(create_ray_tracing_pipeline(
                     "solari_lighting_restir_initial_with_psr_pipeline",
                     "initial",
                     &shaders.restir,
                     true,
                     ExtraBindGroup::DlssRrGuideBuffers,
                     vec![],
-                ),
+                )),
                 temporal: create_stage_pipeline(
                     reuse_stage,
                     "solari_lighting_restir_temporal_pipeline",
@@ -936,7 +959,8 @@ impl SolariLightingPipelines {
                 ),
             },
             no_restir: NoRestirPipelines {
-                initial_and_shade: create_ray_tracing_pipeline(
+                initial_and_shade: create_stage_pipeline(
+                    lighting_stage,
                     "solari_lighting_initial_and_shade_pipeline",
                     "initial_and_shade",
                     &shaders.no_restir,
@@ -945,7 +969,8 @@ impl SolariLightingPipelines {
                     vec![],
                 ),
                 #[cfg(all(feature = "dlss", not(feature = "force_disable_dlss")))]
-                initial_and_shade_with_psr: create_ray_tracing_pipeline(
+                initial_and_shade_with_psr: create_stage_pipeline(
+                    lighting_stage,
                     "solari_lighting_initial_and_shade_with_psr_pipeline",
                     "initial_and_shade",
                     &shaders.no_restir,

@@ -37,11 +37,21 @@ fn any_hit(@builtin(instance_custom_data) instance_id: u32, @builtin(primitive_i
     }
 }
 
+// compute_lighting variant: 8x4 (one warp) workgroups, measured fastest for the compute version
+@if(COMPUTE_ENTRY)
+@compute @workgroup_size(8, 4, 1)
+fn initial_and_shade(@builtin(workgroup_id) workgroup_id: vec3<u32>, @builtin(global_invocation_id) global_id: vec3<u32>) {
+    initial_and_shade_impl(global_id, workgroup_id);
+}
+
+@if(!COMPUTE_ENTRY)
 @ray_generation
 fn initial_and_shade(@builtin(ray_invocation_id) ray_id: vec3<u32>) {
     let ids = launch_ids(ray_id);
-    let global_id = ids.global_id;
-    let workgroup_id = ids.workgroup_id;
+    initial_and_shade_impl(ids.global_id, ids.workgroup_id);
+}
+
+fn initial_and_shade_impl(global_id: vec3<u32>, workgroup_id: vec3<u32>) {
     if any(global_id.xy >= vec2u(view.main_pass_viewport.zw)) { return; }
 
     let pixel_index = global_id.x + global_id.y * u32(view.main_pass_viewport.z);

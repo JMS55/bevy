@@ -87,7 +87,12 @@ fn compact_world_cache_write_active_cells(
 
         let max_updates = constants.world_cache_max_cell_updates_per_frame;
         let update_count = min(active_cell_count, max_updates);
-        world_cache_active_cells_dispatch = DispatchIndirectArgs((update_count + 63u) / 64u, 1u, 1u);
+        @if(WORLD_CACHE_UPDATE_COMPUTE) {
+            world_cache_active_cells_dispatch = DispatchIndirectArgs((update_count + 63u) / 64u, 1u, 1u);
+        } @else {
+            // Ray count for trace_rays_indirect: (64, ceil(update_count / 64), 1)
+            world_cache_active_cells_dispatch = DispatchIndirectArgs(64u, (update_count + 63u) / 64u, 1u);
+        }
 
         var window_start = 0u;
         if active_cell_count > max_updates {

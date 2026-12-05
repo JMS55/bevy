@@ -6,7 +6,8 @@ import package::scene::brdf::{brdf_pdf, evaluate_and_sample_brdf, evaluate_brdf,
 import package::realtime::light_candidates::{candidate_light_sample, generate_directional_light_candidate, generate_local_light_candidate, light_candidate_split, LightCandidate};
 import package::realtime::bindings::{empty_reservoir, Reservoir, constants, view};
 import package::scene::sampling::{calculate_resolved_light_contribution, isinf, local_light_count, LightSample, NULL_LIGHT_ID, power_heuristic, trace_visibility, sample_environment_map_light};
-import package::scene::bindings::{MIRROR_ROUGHNESS_THRESHOLD, RAY_T_MAX, RAY_T_MIN, resolve_ray_hit_full, ResolvedMaterial, ResolvedRayHitFull, trace_ray};
+import package::scene::bindings::{MIRROR_ROUGHNESS_THRESHOLD, RAY_T_MAX, RAY_T_MIN, ResolvedMaterial, ResolvedRayHitFull};
+import package::scene::shading_ray::trace_shading_ray;
 import package::realtime::world_cache_query::{get_cell_size, query_world_cache, WORLD_CACHE_CELL_LIFETIME};
 import package::scene::ray_cone::{RayCone, ray_cone_apply_curvature, ray_cone_apply_roughness, ray_cone_from_camera, ray_cone_propagate};
 
@@ -105,7 +106,9 @@ fn generate_initial_path(world_position: vec3<f32>, world_normal: vec3<f32>, mat
         let next_bounce = evaluate_and_sample_brdf(path.wo, path.normal, path.material, F_ab, rng);
         if next_bounce.pdf == 0.0 { break; }
         let ray_cone = ray_cone_apply_roughness(path.ray_cone, path.material.roughness, next_bounce.diffuse_selected, bounce == 0u);
-        let ray = trace_ray(path.ray_origin, next_bounce.wi, RAY_T_MIN, RAY_T_MAX, RAY_FLAG_NONE);
+        let path_bits = select(0u, 1u, bounce == 0u) | select(0u, 2u, next_bounce.diffuse_selected);
+        let shading_ray = trace_shading_ray(path.ray_origin, next_bounce.wi, RAY_T_MIN, RAY_T_MAX, RAY_FLAG_NONE, ray_cone, path_bits, bounce);
+        let ray = shading_ray.ray;
 
         if ray.kind == RAY_QUERY_INTERSECTION_NONE {
             @if(DLSS_RR_GUIDE_BUFFERS)
@@ -113,7 +116,7 @@ fn generate_initial_path(world_position: vec3<f32>, world_normal: vec3<f32>, mat
                 psr_environment_miss(pixel_id, wo);
             }
 
-            let environment_map_light_radiance = sample_environment_map_light(next_bounce.wi);
+            let environment_map_light_radiance = shading_ray.miss_radiance;
             @if(RESTIR) {
                 generate_environment_map_light_candidate(&path, next_bounce, environment_map_light_radiance, primary_F_ab, bounce, rng);
             } @else {
@@ -124,7 +127,7 @@ fn generate_initial_path(world_position: vec3<f32>, world_normal: vec3<f32>, mat
         }
 
         let ray_cone_at_hit = ray_cone_propagate(ray_cone, ray.t);
-        let ray_hit = resolve_ray_hit_full(ray, -next_bounce.wi, ray_cone_at_hit.width);
+        let ray_hit = shading_ray.hit;
         let p_brdf = next_bounce.pdf;
 
         @if(DLSS_RR_GUIDE_BUFFERS)

@@ -1,7 +1,8 @@
 use super::RenderQueue;
 use crate::render_resource::{
     BindGroup, BindGroupLayout, Buffer, ComputePipeline, RawMeshPipelineDescriptor,
-    RawRenderPipelineDescriptor, RenderPipeline, Sampler, Texture,
+    RawRayTracingPipelineDescriptor, RawRenderPipelineDescriptor, RayTracingPipeline,
+    RenderPipeline, Sampler, Texture,
 };
 use crate::renderer::wgpu_wrapper;
 use bevy_ecs::resource::Resource;
@@ -205,6 +206,16 @@ impl RenderDevice {
     ) -> ComputePipeline {
         let wgpu_compute_pipeline = self.device.create_compute_pipeline(desc);
         ComputePipeline::from(wgpu_compute_pipeline)
+    }
+
+    /// Creates a [`RayTracingPipeline`] from a [`RawRayTracingPipelineDescriptor`].
+    #[inline]
+    pub fn create_ray_tracing_pipeline(
+        &self,
+        desc: &RawRayTracingPipelineDescriptor,
+    ) -> RayTracingPipeline {
+        let wgpu_ray_tracing_pipeline = self.device.create_ray_tracing_pipeline(desc);
+        RayTracingPipeline::from(wgpu_ray_tracing_pipeline)
     }
 
     /// Creates a [`RenderPipeline`] from a [`RawMeshPipelineDescriptor`].

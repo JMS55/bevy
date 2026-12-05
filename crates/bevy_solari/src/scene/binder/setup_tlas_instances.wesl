@@ -16,10 +16,22 @@ fn setup_tlas_instances(@builtin(global_invocation_id) global_id: vec3<u32>) {
         return;
     }
 
+    // Bit 0 of the BLAS reference marks non-opaque BLASes
+    var blas_ref = blas_refs[slot];
+    let non_opaque = blas_ref.x & 1u;
+    blas_ref.x &= ~1u;
+
+    // Shader binding table record offset: hit group 1 (the one with an any hit stage) for
+    // non-opaque instances in the `hitgroups` experiment variant
+    var sbt_offset = 0u;
+    @if(HIT_GROUPS_BY_OPACITY) {
+        sbt_offset = non_opaque;
+    }
+
     instances[slot] = TlasInstance(
         transforms[slot],
         (slot & 0xFFFFFFu) | 0xFF000000u,
-        0u,
-        blas_refs[slot],
+        sbt_offset,
+        blas_ref,
     );
 }

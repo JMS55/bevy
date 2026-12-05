@@ -1,3 +1,5 @@
+use crate::experiment::SolariExperiment;
+use crate::scene::blas::BlasOpacity;
 use super::{
     bind_group::BindGroupCacheState, instances::InstanceState, tlas_build, BlasManager,
     RaytracingSceneBindings,
@@ -29,6 +31,8 @@ use wgpu::{BufferTransition, BufferUses};
 pub struct TlasInstanceSetupPipeline {
     pub layout: BindGroupLayoutDescriptor,
     pub id: Option<CachedComputePipelineId>,
+    /// Variant for the `hitgroups` experiment: non-opaque instances use hit group 1.
+    pub id_hit_groups: Option<CachedComputePipelineId>,
 }
 
 impl FromWorld for TlasInstanceSetupPipeline {
@@ -46,24 +50,35 @@ impl FromWorld for TlasInstanceSetupPipeline {
         );
 
         if tlas_build::resolve(world.resource::<RenderDevice>()).is_none() {
-            return Self { layout, id: None };
+            return Self {
+                layout,
+                id: None,
+                id_hit_groups: None,
+            };
         }
 
         let shader = load_embedded_asset!(world, "setup_tlas_instances.wesl");
-        let id =
+        let queue = |hit_groups: bool| {
             world
                 .resource::<PipelineCache>()
                 .queue_compute_pipeline(ComputePipelineDescriptor {
                     label: Some("tlas_instance_setup_pipeline".into()),
                     layout: vec![layout.clone()],
-                    shader,
+                    shader: shader.clone(),
+                    shader_defs: if hit_groups {
+                        vec!["HIT_GROUPS_BY_OPACITY".into()]
+                    } else {
+                        vec![]
+                    },
                     entry_point: Some("setup_tlas_instances".into()),
                     ..default()
-                });
+                })
+        };
 
         Self {
-            layout,
-            id: Some(id),
+            layout: layout.clone(),
+            id: Some(queue(false)),
+            id_hit_groups: Some(queue(true)),
         }
     }
 }
@@ -334,6 +349,7 @@ pub fn build_raytracing_tlas(
     mut blas_manager: ResMut<BlasManager>,
     pipeline_cache: Res<PipelineCache>,
     pipeline: Res<TlasInstanceSetupPipeline>,
+    experiment: Res<SolariExperiment>,
     mut render_context: RenderContext,
 ) {
     let bindings = &mut *bindings;
@@ -341,10 +357,20 @@ pub fn build_raytracing_tlas(
 
     let built = match bindings.tlas.raw {
         Some(backend) => {
-            setup_tlas_instances(bindings, &pipeline_cache, &pipeline, &mut render_context)
-                && build_tlas_raw(bindings, backend, &mut render_context)
+            setup_tlas_instances(
+                bindings,
+                &pipeline_cache,
+                &pipeline,
+                experiment.hit_groups,
+                &mut render_context,
+            ) && build_tlas_raw(bindings, backend, &mut render_context)
         }
-        None => build_tlas_through_wgpu_core(bindings, &blas_manager, &mut render_context),
+        None => build_tlas_through_wgpu_core(
+            bindings,
+            &blas_manager,
+            &experiment,
+            &mut render_context,
+        ),
     };
 
     if built {
@@ -362,6 +388,7 @@ fn setup_tlas_instances(
     bindings: &mut RaytracingSceneBindings,
     pipeline_cache: &PipelineCache,
     pipeline: &TlasInstanceSetupPipeline,
+    hit_groups: bool,
     render_context: &mut RenderContext,
 ) -> bool {
     if bindings.tlas.structures[bindings.tlas.current_index].is_none() {
@@ -370,9 +397,12 @@ fn setup_tlas_instances(
 
     let (Some(bind_group), Some(compute_pipeline), Some(instances), Some(scratch)) = (
         bindings.tlas.instance_setup_bind_group.as_ref(),
-        pipeline
-            .id
-            .and_then(|id| pipeline_cache.get_compute_pipeline(id)),
+        if hit_groups {
+            pipeline.id_hit_groups
+        } else {
+            pipeline.id
+        }
+        .and_then(|id| pipeline_cache.get_compute_pipeline(id)),
         bindings.tlas.instance_descriptors.as_ref(),
         bindings.tlas.scratch.as_ref(),
     ) else {
@@ -480,6 +510,7 @@ fn build_tlas_raw(
 fn build_tlas_through_wgpu_core(
     bindings: &mut RaytracingSceneBindings,
     blas_manager: &BlasManager,
+    experiment: &SolariExperiment,
     render_context: &mut RenderContext,
 ) -> bool {
     // An empty scene leaves the index unswapped, so whatever is here belongs to an earlier frame
@@ -506,7 +537,14 @@ fn build_tlas_through_wgpu_core(
             let Some(blas) = blas_manager.get(&blas_key) else {
                 continue;
             };
-            tlas[slot as usize] = Some(TlasInstance::new(blas, transform, slot, 0xFF, 0));
+            tlas[slot as usize] = Some(TlasInstance::new(
+                blas,
+                transform,
+                slot,
+                0xFF,
+                experiment.instance_hit_group(blas_key.opacity == BlasOpacity::NonOpaque),
+                wgpu::AccelerationStructureInstanceFlags::empty(),
+            ));
         }
     }
 

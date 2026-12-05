@@ -1,0 +1,146 @@
+# Solari ray tracing pipeline / SER variants: instructions for the RTX 5080 run
+
+Branch `solari-rt-pipelines` on `JMS55/bevy`. Experiment branch: not for merging.
+
+Solari runs every per-pixel pass as a **ray tracing pipeline** (`@ray_generation` entry points,
+`trace_rays`) on wgpu 31, and traces shading rays through **hit objects** with **shader execution
+reordering** (SER, `reorderThread`). The 3080 this was developed on has no reorder hardware
+(`reorderThread` is a no-op on Ampere). The point of the 5080 run is to measure what reordering and
+the other pipeline variants do on hardware that actually reorders.
+
+Every variant is switched **at runtime inside one running app** (`SolariExperiment` resource,
+`crates/bevy_solari/src/experiment.rs`). There are no rebuilds or relaunches per variant: one launch
+per (scene, ReSTIR) config cycles through all of them.
+
+## Setup
+
+1. `git fetch origin && git switch solari-rt-pipelines`
+2. `naga` comes from `JMS55/wgpu` branch `naga-31-ignore-intersection`. It's naga 31.0.1 plus
+   `ignoreIntersection()` / `acceptHitAndEndSearch()`. `wgsl-types` is vendored in
+   `vendor/wgsl-types`. Both are set up in the root `Cargo.toml` `[patch.crates-io]`, so nothing to
+   do.
+3. DLSS: `dlss_wgpu` 7 needs the DLSS 310.9.16 SDK. Set the `DLSS_SDK` env var to it and build with
+   the `dlss` features below. Without the SDK, drop `bevy/dlss zero_day/dlss` from the features:
+   timings then aren't comparable to the 3080 numbers, but the variant-vs-variant comparisons still
+   are. Say which one you used.
+4. Assets:
+   - Bistro needs `assets/Bistro_Godot.glb`. It's untracked here; it's an LFS file on `JMS55/bevy-anr`.
+     Ask JMS55 if you don't have it.
+   - Zero-Day downloads its assets on first run (the `https` feature) into `.web-asset-cache/`. The
+     first launch takes minutes.
+5. Build (release; `CARGO_INCREMENTAL=0` keeps the target dir small):
+   ```sh
+   CARGO_INCREMENTAL=0 cargo build --release -p bevy -p zero_day --example solari --bin zero_day \
+     --features "bevy/bevy_solari bevy/https bevy/free_camera bevy/dlss zero_day/dlss bevy/embedded_watcher"
+   ```
+   Some crates in this checkout need a recent toolchain; if stable fails, use `cargo +nightly`.
+6. Check that the GPU actually reorders: `vulkaninfo | grep -i reorder` should show
+   `rayTracingInvocationReorderReorderingHint = REORDER` (the 3080 shows `NONE`).
+
+## Running
+
+`examples/3d/solari_variants/vrun.sh <bistro|zeroday> <restir 0|1> <cycles> <windows> <variant>...`
+
+- Launches the scene with the perf harness (`examples/3d/perf_harness.rs`). The camera and animation
+  freeze after loading, vsync is off, and each `*/elapsed_gpu` span is recorded as 3-second-window
+  medians.
+- Primes each variant once: switches to it, waits until it renders (pipeline compile), and
+  screenshots it.
+- Then measures `cycles` interleaved rounds of `windows` windows per variant, discarding the window
+  that straddles each switch.
+- Prints lighting / world cache medians vs the first variant, plus each screenshot's mean
+  |diff|/255 and brightness ratio vs the first variant. Then it prints the app log's errors.
+- Output goes to `examples/3d/solari_variants/out/` (CSV, log, PNGs). `OUT_DIR`, `SOLARI_EXE` and
+  `ZERO_DAY_EXE` override the paths.
+- Keep the app window visible and unminimized while it runs, and run nothing else on the GPU.
+- Needs bash (Git Bash on Windows) and Python 3. Pillow is optional, for the image column.
+
+Expected time: about 10 s to prime each variant, plus `cycles × (windows + 1) × 3 s` per variant to
+measure.
+
+### What to run
+
+Run all four configs, with 2 cycles × 2 windows, and the default variant first:
+
+```sh
+V="default noser anyhit ch miss ch,miss anyhit,ch hitgroups hitgroups,anyhit compute_reuse compute_wc \
+wc_alphatest wc_alphatest,anyhit swizzle reorder=none reorder=hitmiss reorder=hitobject reorder=path \
+reorder=resolved bits=4 bits=8 reorder_first anyhit,reorder=none ch,reorder=none"
+for c in "bistro 0" "bistro 1" "zeroday 0" "zeroday 1"; do
+  examples/3d/solari_variants/vrun.sh $c 2 2 $V | tee -a out_5080.txt
+done
+```
+
+That's about 25 min per config. Then re-run, at more cycles, the variants whose result is within
+~3% of the default or otherwise ambiguous, and keep `default` in every run. Zero-Day is noisier than
+Bistro: Bistro repeats to about 1%, while Zero-Day's lighting jumps between two speed levels about 4%
+apart, so only trust larger Zero-Day differences.
+
+If you can, lock the GPU clocks first: `nvidia-smi -lgc <base>,<base>` needs an admin shell, so ask
+the person at the machine; reset afterwards with `nvidia-smi -rgc`. Report whether clocks were
+locked.
+
+`SOLARI_NO_DUPLICATE_ANY_HIT=1` sets `NO_DUPLICATE_ANY_HIT_INVOCATION` on alpha-masked BLAS
+geometry. BLAS flags are fixed at build time, so this one is a separate launch: compare
+`anyhit` with and without it.
+
+### Variant flags
+
+Combine flags with commas. `default` is the baseline: ray-query alpha-test loop, recorded with
+`hitObjectRecordFromQuery`, reordered by material id with 16 hint bits, surface resolved in ray
+generation.
+
+| flag | what changes |
+|---|---|
+| `noser` | plain ray queries, no hit objects or `reorderThread` (no SER at all) |
+| `anyhit` | shading rays traverse with `hitObjectTraceRay`; alpha test in the any hit stage (`ignoreIntersection`) |
+| `ch` | surface resolve (vertex fetch, textures, normal map) moves into the closest hit stage, run after reordering via `hitObjectExecuteShader`; result returned in a ~140-byte payload |
+| `miss` | environment lookup moves into the miss stage, via `hitObjectExecuteShader` (12-byte payload) |
+| `hitgroups` | two hit groups: opaque instances → group 0 (no any hit), alpha-masked → group 1 (any hit). Default: all instances use one group |
+| `compute_reuse` | ReSTIR temporal + spatial passes as compute pipelines (they only trace visibility rays) |
+| `compute_wc` | world cache update as a compute pipeline with ray queries |
+| `wc_alphatest` | alpha test world cache rays (default: force opaque) |
+| `swizzle` | ray generation launched as (64, #8x8 tiles), so 64 consecutive launch ids cover one 8x8 tile |
+| `reorder=none` | hit objects but never `reorderThread` |
+| `reorder=hitmiss` | 1-bit hint: hit or miss |
+| `reorder=hitobject` | `reorderThread(&hit)` with no user hint (driver sorts by hit object only) |
+| `reorder=path` | material id + 2 path-state bits (first bounce, diffuse lobe) |
+| `reorder=resolved` | reorder *after* resolving the surface, by roughness bucket / metallic / emissive |
+| `bits=N` | number of hint bits (3–16, default 16) |
+| `reorder_first` | only reorder on a path's first bounce |
+
+Restrictions: `noser` can't be combined with `anyhit`, `ch` or `miss`. The parser rejects those
+combinations, and a rejected spec is logged as `perf: bad variant`.
+
+## 3080 reference (Ampere, no reorder hardware, 1080p DLSS-RR, clocks not locked)
+
+Smoke run, 1 window per variant, ReSTIR on; lighting time vs default:
+
+| variant | Bistro | Zero-Day |
+|---|---|---|
+| anyhit | +8% | +16% |
+| ch | +12% | +30% |
+| miss | — | +5% |
+| ch,miss | +15% | +39% |
+| hitgroups | 0% | 0% |
+| compute_reuse | 0% | 0% |
+| compute_wc | world cache −9% | world cache −9% |
+| wc_alphatest | world cache +38% | 0% |
+| swizzle | +12% | +13% |
+| reorder=* / bits / reorder_first / noser | within 1% (reorder is a no-op on Ampere) | within 1% |
+
+Every variant matches the default image within run-to-run noise: Bistro 1.2–1.8/255, Zero-Day ±4%
+brightness. That covers the pathtracer too (`solari --bistro --pathtracer`, which also takes
+`SOLARI_VARIANT=...`).
+
+## What to report back
+
+Paste the four tables from `vrun.sh` (they're also in `out_5080.txt`) into the notes file this
+branch's README points to, or into the chat that sent you, and add:
+
+- GPU and driver, whether clocks were locked, and DLSS on or off.
+- Which reorder variant wins, by how much vs `reorder=none` and vs `noser`, per scene and ReSTIR
+  setting. This is the main question: does SER pay for itself on Blackwell?
+- Whether `anyhit` and `ch` stop being slower once reordering is real. On the 3080 they cost 8–30%.
+- `swizzle`, `compute_reuse`, `compute_wc` and `hitgroups` deltas, and whether any variant's image
+  column is far outside the noise. That would be a bug: send its PNG next to the default's.

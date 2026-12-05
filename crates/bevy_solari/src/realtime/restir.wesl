@@ -1,9 +1,12 @@
 //! https://intro-to-restir.cwyman.org/presentations/2023ReSTIR_Course_Notes.pdf
 
+import package::scene::bindings::passes_alpha_test_at;
+import package::scene::shading_ray::{ShadingPayload, shading_closest_hit, shading_miss};
 import bevy_core_pipeline::tonemapping::tonemapping_luminance as luminance;
 import bevy_pbr::render::utils::{rand_f, rand_u, sample_disk};
 import bevy_render::utils::octahedral_decode;
 import package::scene::brdf::{brdf_pdf, evaluate_brdf, F_AB};
+import package::realtime::launch::launch_ids;
 import package::realtime::gbuffer_utils::{gpixel_resolve, permute_pixel, pixel_dissimilar};
 import package::realtime::initial_path::{generate_initial_path, nee_probability};
 import package::realtime::bindings::{depth_buffer, empty_reservoir, gbuffer, load_motion_vector, previous_depth_buffer, previous_gbuffer, previous_view, reservoirs_a, reservoirs_b, Reservoir, constants, view, view_output};
@@ -12,11 +15,41 @@ import package::scene::bindings::{light_sources, LIGHT_NOT_PRESENT_THIS_FRAME, p
 import package::realtime::world_cache_query::{query_world_cache, WORLD_CACHE_CELL_LIFETIME};
 
 enable wgpu_ray_query;
+enable wgpu_ray_tracing_pipeline;
+enable wgpu_ray_tracing_invocation_reorder;
+enable primitive_index;
 
 const SPATIAL_REUSE_RADIUS_PIXELS = 30.0;
 
-@compute @workgroup_size(8, 8, 1)
-fn initial(@builtin(workgroup_id) workgroup_id: vec3<u32>, @builtin(global_invocation_id) global_id: vec3<u32>) {
+// Stages of every ray tracing pipeline. Hits are shaded in ray generation unless the
+// CLOSEST_HIT_SHADING or MISS_SHADER experiment variants move that work into these stages.
+var<incoming_ray_payload> incoming_payload: ShadingPayload;
+
+@miss
+@incoming_payload(incoming_payload)
+fn miss(@builtin(world_ray_direction) ray_direction: vec3<f32>) {
+    incoming_payload = shading_miss(incoming_payload, ray_direction);
+}
+
+@closest_hit
+@incoming_payload(incoming_payload)
+fn closest_hit(@builtin(instance_custom_data) instance_id: u32, @builtin(primitive_index) triangle_id: u32, @builtin(hit_barycentrics) barycentrics: vec2<f32>, @builtin(hit_kind) hit_kind: u32, @builtin(world_ray_direction) ray_direction: vec3<f32>, @builtin(ray_t_current_max) t: f32) {
+    incoming_payload = shading_closest_hit(incoming_payload, instance_id, triangle_id, barycentrics, hit_kind, ray_direction, t);
+}
+
+@any_hit
+@incoming_payload(incoming_payload)
+fn any_hit(@builtin(instance_custom_data) instance_id: u32, @builtin(primitive_index) triangle_id: u32, @builtin(hit_barycentrics) barycentrics: vec2<f32>) {
+    if !passes_alpha_test_at(instance_id, triangle_id, barycentrics) {
+        ignoreIntersection();
+    }
+}
+
+@ray_generation
+fn initial(@builtin(ray_invocation_id) ray_id: vec3<u32>) {
+    let ids = launch_ids(ray_id);
+    let global_id = ids.global_id;
+    let workgroup_id = ids.workgroup_id;
     if any(global_id.xy >= vec2u(view.main_pass_viewport.zw)) { return; }
 
     let pixel_index = global_id.x + global_id.y * u32(view.main_pass_viewport.z);
@@ -34,8 +67,19 @@ fn initial(@builtin(workgroup_id) workgroup_id: vec3<u32>, @builtin(global_invoc
     reservoirs_b[pixel_index] = initial.reservoir;
 }
 
+@if(COMPUTE_ENTRY)
 @compute @workgroup_size(8, 8, 1)
 fn temporal(@builtin(global_invocation_id) global_id: vec3<u32>) {
+    temporal_impl(global_id);
+}
+
+@if(!COMPUTE_ENTRY)
+@ray_generation
+fn temporal(@builtin(ray_invocation_id) ray_id: vec3<u32>) {
+    temporal_impl(launch_ids(ray_id).global_id);
+}
+
+fn temporal_impl(global_id: vec3<u32>) {
     if any(global_id.xy >= vec2u(view.main_pass_viewport.zw)) { return; }
 
     let pixel_index = global_id.x + global_id.y * u32(view.main_pass_viewport.z);
@@ -56,8 +100,19 @@ fn temporal(@builtin(global_invocation_id) global_id: vec3<u32>) {
     reservoirs_b[pixel_index] = merge_result.merged_reservoir;
 }
 
+@if(COMPUTE_ENTRY)
 @compute @workgroup_size(8, 8, 1)
 fn spatial_and_shade(@builtin(global_invocation_id) global_id: vec3<u32>) {
+    spatial_and_shade_impl(global_id);
+}
+
+@if(!COMPUTE_ENTRY)
+@ray_generation
+fn spatial_and_shade(@builtin(ray_invocation_id) ray_id: vec3<u32>) {
+    spatial_and_shade_impl(launch_ids(ray_id).global_id);
+}
+
+fn spatial_and_shade_impl(global_id: vec3<u32>) {
     if any(global_id.xy >= vec2u(view.main_pass_viewport.zw)) { return; }
 
     let pixel_index = global_id.x + global_id.y * u32(view.main_pass_viewport.z);

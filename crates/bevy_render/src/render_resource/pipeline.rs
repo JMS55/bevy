@@ -86,3 +86,45 @@ impl Deref for ComputePipeline {
         &self.value
     }
 }
+
+define_atomic_id!(RayTracingPipelineId);
+
+wgpu_wrapper! {
+    #[derive(Clone, Debug)]
+    struct WgpuRayTracingPipeline(wgpu::RayTracingPipeline);
+}
+
+/// A [`RayTracingPipeline`] represents a ray tracing pipeline and its shader stages.
+///
+/// May be converted from and dereferences to a wgpu [`RayTracingPipeline`](wgpu::RayTracingPipeline).
+#[derive(Clone, Debug)]
+pub struct RayTracingPipeline {
+    id: RayTracingPipelineId,
+    value: WgpuRayTracingPipeline,
+}
+
+impl RayTracingPipeline {
+    /// Returns the [`RayTracingPipelineId`].
+    #[inline]
+    pub fn id(&self) -> RayTracingPipelineId {
+        self.id
+    }
+}
+
+impl From<wgpu::RayTracingPipeline> for RayTracingPipeline {
+    fn from(value: wgpu::RayTracingPipeline) -> Self {
+        RayTracingPipeline {
+            id: RayTracingPipelineId::new(),
+            value: WgpuRayTracingPipeline::new(value),
+        }
+    }
+}
+
+impl Deref for RayTracingPipeline {
+    type Target = wgpu::RayTracingPipeline;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.value
+    }
+}

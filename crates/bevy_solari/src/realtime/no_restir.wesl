@@ -1,12 +1,45 @@
+import package::scene::bindings::passes_alpha_test_at;
+import package::scene::shading_ray::{ShadingPayload, shading_closest_hit, shading_miss};
+import package::realtime::launch::launch_ids;
 import package::realtime::gbuffer_utils::gpixel_resolve;
 import package::realtime::initial_path::generate_initial_path;
 import package::realtime::bindings::{constants, depth_buffer, gbuffer, view, view_output};
 import package::realtime::world_cache_query::{query_world_cache, WORLD_CACHE_CELL_LIFETIME};
 
 enable wgpu_ray_query;
+enable wgpu_ray_tracing_pipeline;
+enable wgpu_ray_tracing_invocation_reorder;
+enable primitive_index;
 
-@compute @workgroup_size(8, 8, 1)
-fn initial_and_shade(@builtin(workgroup_id) workgroup_id: vec3<u32>, @builtin(global_invocation_id) global_id: vec3<u32>) {
+// Stages of every ray tracing pipeline. Hits are shaded in ray generation unless the
+// CLOSEST_HIT_SHADING or MISS_SHADER experiment variants move that work into these stages.
+var<incoming_ray_payload> incoming_payload: ShadingPayload;
+
+@miss
+@incoming_payload(incoming_payload)
+fn miss(@builtin(world_ray_direction) ray_direction: vec3<f32>) {
+    incoming_payload = shading_miss(incoming_payload, ray_direction);
+}
+
+@closest_hit
+@incoming_payload(incoming_payload)
+fn closest_hit(@builtin(instance_custom_data) instance_id: u32, @builtin(primitive_index) triangle_id: u32, @builtin(hit_barycentrics) barycentrics: vec2<f32>, @builtin(hit_kind) hit_kind: u32, @builtin(world_ray_direction) ray_direction: vec3<f32>, @builtin(ray_t_current_max) t: f32) {
+    incoming_payload = shading_closest_hit(incoming_payload, instance_id, triangle_id, barycentrics, hit_kind, ray_direction, t);
+}
+
+@any_hit
+@incoming_payload(incoming_payload)
+fn any_hit(@builtin(instance_custom_data) instance_id: u32, @builtin(primitive_index) triangle_id: u32, @builtin(hit_barycentrics) barycentrics: vec2<f32>) {
+    if !passes_alpha_test_at(instance_id, triangle_id, barycentrics) {
+        ignoreIntersection();
+    }
+}
+
+@ray_generation
+fn initial_and_shade(@builtin(ray_invocation_id) ray_id: vec3<u32>) {
+    let ids = launch_ids(ray_id);
+    let global_id = ids.global_id;
+    let workgroup_id = ids.workgroup_id;
     if any(global_id.xy >= vec2u(view.main_pass_viewport.zw)) { return; }
 
     let pixel_index = global_id.x + global_id.y * u32(view.main_pass_viewport.z);

@@ -411,7 +411,10 @@ impl InstanceState {
             },
         );
         self.material_ids.grow_and_set(slot, material_slot);
-        self.set_blas_ref(slot, GpuBlasRef(blas_address));
+        // Bit 0 marks non-opaque BLASes for the `hitgroups` experiment variant; BLAS addresses
+        // are 256-byte aligned and setup_tlas_instances.wesl strips it
+        let non_opaque = u64::from(instance.opacity == BlasOpacity::NonOpaque);
+        self.set_blas_ref(slot, GpuBlasRef(blas_address | non_opaque));
 
         let is_emissive = inputs
             .assets

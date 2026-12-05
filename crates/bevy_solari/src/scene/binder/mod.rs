@@ -77,7 +77,11 @@ impl FromWorld for RaytracingSceneBindings {
         let bind_group_layout = BindGroupLayoutDescriptor::new(
             "raytracing_scene_bind_group_layout",
             &BindGroupLayoutEntries::sequential(
-                ShaderStages::COMPUTE,
+                ShaderStages::COMPUTE
+                    | ShaderStages::RAY_GENERATION
+                    | ShaderStages::ANY_HIT
+                    | ShaderStages::CLOSEST_HIT
+                    | ShaderStages::MISS,
                 (
                     storage_buffer_read_only_sized(false, None).count(MAX_MESH_SLAB_COUNT),
                     storage_buffer_read_only_sized(false, None).count(MAX_MESH_SLAB_COUNT),

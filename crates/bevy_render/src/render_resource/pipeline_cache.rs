@@ -1,6 +1,7 @@
 use bevy_material::descriptor::{
-    BindGroupLayoutDescriptor, CachedComputePipelineId, ComputePipelineDescriptor,
-    MeshPipelineDescriptor, PipelineDescriptor, RenderPipelineDescriptor,
+    BindGroupLayoutDescriptor, CachedComputePipelineId, CachedRayTracingPipelineId,
+    ComputePipelineDescriptor, MeshPipelineDescriptor, PipelineDescriptor,
+    RayTracingPipelineDescriptor, RenderPipelineDescriptor,
 };
 use smallvec::SmallVec;
 
@@ -36,6 +37,7 @@ pub enum Pipeline {
     RenderPipeline(RenderPipeline),
     ComputePipeline(ComputePipeline),
     MeshPipeline(RenderPipeline),
+    RayTracingPipeline(RayTracingPipeline),
 }
 
 pub struct CachedPipeline {
@@ -323,7 +325,8 @@ impl PipelineCache {
         match &self.pipelines[id.id()].descriptor {
             PipelineDescriptor::RenderPipelineDescriptor(descriptor) => descriptor,
             PipelineDescriptor::ComputePipelineDescriptor(_)
-            | PipelineDescriptor::MeshPipelineDescriptor(_) => unreachable!(),
+            | PipelineDescriptor::MeshPipelineDescriptor(_)
+            | PipelineDescriptor::RayTracingPipelineDescriptor(_) => unreachable!(),
         }
     }
 
@@ -340,7 +343,8 @@ impl PipelineCache {
     ) -> &ComputePipelineDescriptor {
         match &self.pipelines[id.id()].descriptor {
             PipelineDescriptor::RenderPipelineDescriptor(_)
-            | PipelineDescriptor::MeshPipelineDescriptor(_) => unreachable!(),
+            | PipelineDescriptor::MeshPipelineDescriptor(_)
+            | PipelineDescriptor::RayTracingPipelineDescriptor(_) => unreachable!(),
             PipelineDescriptor::ComputePipelineDescriptor(descriptor) => descriptor,
         }
     }
@@ -358,7 +362,8 @@ impl PipelineCache {
     ) -> &MeshPipelineDescriptor {
         match &self.pipelines[id.id()].descriptor {
             PipelineDescriptor::RenderPipelineDescriptor(_)
-            | PipelineDescriptor::ComputePipelineDescriptor(_) => unreachable!(),
+            | PipelineDescriptor::ComputePipelineDescriptor(_)
+            | PipelineDescriptor::RayTracingPipelineDescriptor(_) => unreachable!(),
             PipelineDescriptor::MeshPipelineDescriptor(descriptor) => descriptor,
         }
     }
@@ -414,6 +419,55 @@ impl PipelineCache {
         } else {
             None
         }
+    }
+
+    /// Try to retrieve a ray tracing pipeline GPU object from a cached ID.
+    ///
+    /// See [`PipelineCache::queue_ray_tracing_pipeline()`].
+    #[inline]
+    pub fn get_ray_tracing_pipeline(
+        &self,
+        id: CachedRayTracingPipelineId,
+    ) -> Option<&RayTracingPipeline> {
+        if let CachedPipelineState::Ok(Pipeline::RayTracingPipeline(pipeline)) =
+            &self.pipelines.get(id.id())?.state
+        {
+            Some(pipeline)
+        } else {
+            None
+        }
+    }
+
+    /// Get the state of a cached ray tracing pipeline.
+    ///
+    /// See [`PipelineCache::queue_ray_tracing_pipeline()`].
+    #[inline]
+    pub fn get_ray_tracing_pipeline_state(
+        &self,
+        id: CachedRayTracingPipelineId,
+    ) -> &CachedPipelineState {
+        self.pipelines
+            .get(id.id())
+            .map_or(&CachedPipelineState::Queued, |pipeline| &pipeline.state)
+    }
+
+    /// Insert a ray tracing pipeline into the cache, and queue its creation.
+    ///
+    /// Requires `WgpuFeatures::EXPERIMENTAL_RAY_TRACING_PIPELINES`.
+    pub fn queue_ray_tracing_pipeline(
+        &self,
+        descriptor: RayTracingPipelineDescriptor,
+    ) -> CachedRayTracingPipelineId {
+        let mut new_pipelines = self
+            .new_pipelines
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let id = CachedRayTracingPipelineId::new(self.pipelines.len() + new_pipelines.len());
+        new_pipelines.push(CachedPipeline {
+            descriptor: PipelineDescriptor::RayTracingPipelineDescriptor(Box::new(descriptor)),
+            state: CachedPipelineState::Queued,
+        });
+        id
     }
 
     /// Insert a render pipeline into the cache, and queue its creation.
@@ -717,6 +771,81 @@ impl PipelineCache {
         )
     }
 
+    fn start_create_ray_tracing_pipeline(
+        &mut self,
+        id: CachedPipelineId,
+        descriptor: RayTracingPipelineDescriptor,
+    ) -> CachedPipelineState {
+        let device = self.device.clone();
+        let shader_cache = self.shader_cache.clone();
+        let layout_cache = self.layout_cache.clone();
+        let mut bindgroup_layout_cache = self.bindgroup_layout_cache.lock().unwrap();
+        let bind_group_layout = descriptor
+            .layout
+            .iter()
+            .map(|bind_group_layout_descriptor| {
+                bindgroup_layout_cache.get(&self.device, bind_group_layout_descriptor)
+            })
+            .collect::<SmallVec<[_; BIND_GROUP_LAYOUTS_INLINE_CAPACITY]>>();
+
+        create_pipeline_task(
+            async move {
+                let mut shader_cache = shader_cache.lock().unwrap();
+                let mut layout_cache = layout_cache.lock().unwrap();
+
+                let module =
+                    match shader_cache.get(id, descriptor.shader.id(), &descriptor.shader_defs) {
+                        Ok(module) => module,
+                        Err(err) => return Err(err),
+                    };
+
+                let layout = if descriptor.layout.is_empty() && descriptor.immediate_size == 0 {
+                    None
+                } else {
+                    Some(layout_cache.get(&device, &bind_group_layout, descriptor.immediate_size))
+                };
+
+                drop((shader_cache, layout_cache));
+
+                let constants: Vec<(&str, f64)> = descriptor
+                    .constants
+                    .iter()
+                    .map(|(k, v)| (k.as_ref(), *v))
+                    .collect();
+                let stage = |entry_point| RayTracingStage {
+                    module: &module,
+                    entry_point: Some(entry_point),
+                    compilation_options: PipelineCompilationOptions {
+                        constants: &constants,
+                        zero_initialize_workgroup_memory: false,
+                    },
+                };
+                let intersections: Vec<_> = descriptor
+                    .hit_groups
+                    .iter()
+                    .map(|group| RayTracingIntersectionDescriptor::Triangle {
+                        closest_hit: stage(&group.closest_hit_entry_point),
+                        any_hit: group.any_hit_entry_point.as_deref().map(stage),
+                    })
+                    .collect();
+                let raw_descriptor = RawRayTracingPipelineDescriptor {
+                    label: descriptor.label.as_deref(),
+                    layout: layout.as_ref().map(|layout| -> &PipelineLayout { layout }),
+                    ray_generation: stage(&descriptor.ray_generation_entry_point),
+                    miss: stage(&descriptor.miss_entry_point),
+                    intersections: &intersections,
+                    max_recursion_depth: descriptor.max_recursion_depth,
+                    cache: None,
+                };
+
+                Ok(Pipeline::RayTracingPipeline(
+                    device.create_ray_tracing_pipeline(&raw_descriptor),
+                ))
+            },
+            self.synchronous_pipeline_compilation,
+        )
+    }
+
     fn start_create_mesh_pipeline(
         &mut self,
         id: CachedPipelineId,
@@ -896,6 +1025,9 @@ impl PipelineCache {
                     PipelineDescriptor::MeshPipelineDescriptor(descriptor) => {
                         self.start_create_mesh_pipeline(id, *descriptor.clone())
                     }
+                    PipelineDescriptor::RayTracingPipelineDescriptor(descriptor) => {
+                        self.start_create_ray_tracing_pipeline(id, *descriptor.clone())
+                    }
                 };
             }
 
@@ -1028,6 +1160,11 @@ fn pipeline_error_context(cached_pipeline: &CachedPipeline) -> String {
         }
         PipelineDescriptor::ComputePipelineDescriptor(desc) => {
             format(&desc.shader, &desc.entry_point, &desc.shader_defs)
+        }
+        PipelineDescriptor::RayTracingPipelineDescriptor(desc) => {
+            let entry_point = Some(desc.ray_generation_entry_point.clone());
+            let ray_generation_str = format(&desc.shader, &entry_point, &desc.shader_defs);
+            format!("ray generation {ray_generation_str}")
         }
         PipelineDescriptor::MeshPipelineDescriptor(desc) => {
             let mesh = &desc.mesh;

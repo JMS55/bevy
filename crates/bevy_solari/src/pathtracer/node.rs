@@ -1,6 +1,7 @@
 use super::{prepare::PathtracerAccumulationTexture, Pathtracer};
+use crate::experiment::SolariExperiment;
 use crate::scene::{AtmosphereBindings, RaytracingSceneBindings};
-use bevy_asset::{load_embedded_asset, AssetServer};
+use bevy_asset::{load_embedded_asset, AssetServer, Handle};
 use bevy_ecs::{prelude::*, resource::Resource, system::Commands};
 use bevy_pbr::resources::{AtmosphereTextures, GpuAtmosphere};
 use bevy_render::{
@@ -8,34 +9,69 @@ use bevy_render::{
     render_resource::{
         binding_types::{sampler, texture_2d, texture_storage_2d, uniform_buffer},
         BindGroupEntries, BindGroupLayoutDescriptor, BindGroupLayoutEntries,
-        CachedComputePipelineId, ComputePassDescriptor, ComputePipelineDescriptor,
-        ImageSubresourceRange, PipelineCache, SamplerBindingType, ShaderStages,
+        CachedRayTracingPipelineId, ImageSubresourceRange, PipelineCache, RayTracingPassDescriptor,
+        RayTracingPipelineDescriptor, SamplerBindingType, ShaderStages,
         StorageTextureAccess, TextureFormat, TextureSampleType,
     },
     renderer::{RenderContext, RenderDevice, ViewQuery},
     uniform::DynamicUniformIndex,
     view::{ViewTarget, ViewUniform, ViewUniformOffset, ViewUniforms},
 };
+use bevy_platform::collections::HashMap;
+use bevy_shader::Shader;
 use bevy_utils::default;
 
 /// Resource holding the pathtracer pipeline configuration.
 #[derive(Resource)]
 pub struct PathtracerPipelines {
+    scene_bind_group_layout: BindGroupLayoutDescriptor,
     bind_group_layout: BindGroupLayoutDescriptor,
-    pipeline: CachedComputePipelineId,
+    shader: Handle<Shader>,
+    /// Queued per [`SolariExperiment`] variant on first use.
+    pipelines: HashMap<SolariExperiment, CachedRayTracingPipelineId>,
+}
+
+/// Queues the pathtracer pipeline of the current [`SolariExperiment`] variant the first time it
+/// is used.
+pub fn prepare_pathtracer_pipelines(
+    pipelines: Option<ResMut<PathtracerPipelines>>,
+    experiment: Res<SolariExperiment>,
+    pipeline_cache: Res<PipelineCache>,
+) {
+    let Some(mut pipelines) = pipelines else {
+        return;
+    };
+    if pipelines.pipelines.contains_key(&*experiment) {
+        return;
+    }
+    let pipeline = pipeline_cache.queue_ray_tracing_pipeline(RayTracingPipelineDescriptor {
+        label: Some("pathtracer_pipeline".into()),
+        layout: vec![
+            pipelines.scene_bind_group_layout.clone(),
+            pipelines.bind_group_layout.clone(),
+        ],
+        shader: pipelines.shader.clone(),
+        shader_defs: experiment.shader_defs(false),
+        ray_generation_entry_point: "pathtrace".into(),
+        miss_entry_point: "miss".into(),
+        hit_groups: experiment.hit_groups(),
+        // Hit objects are traced and executed from ray generation only
+        max_recursion_depth: 1,
+        ..default()
+    });
+    pipelines.pipelines.insert(experiment.clone(), pipeline);
 }
 
 /// Initializes the pathtracer pipelines at render startup.
 pub fn init_pathtracer_pipelines(
     mut commands: Commands,
-    pipeline_cache: Res<PipelineCache>,
     scene_bindings: Res<RaytracingSceneBindings>,
     asset_server: Res<AssetServer>,
 ) {
     let bind_group_layout = BindGroupLayoutDescriptor::new(
         "pathtracer_bind_group_layout",
         &BindGroupLayoutEntries::with_indices(
-            ShaderStages::COMPUTE,
+            ShaderStages::RAY_GENERATION,
             (
                 (
                     0,
@@ -56,19 +92,11 @@ pub fn init_pathtracer_pipelines(
         ),
     );
 
-    let pipeline = pipeline_cache.queue_compute_pipeline(ComputePipelineDescriptor {
-        label: Some("pathtracer_pipeline".into()),
-        layout: vec![
-            scene_bindings.bind_group_layout.clone(),
-            bind_group_layout.clone(),
-        ],
-        shader: load_embedded_asset!(asset_server.as_ref(), "pathtracer.wesl"),
-        ..default()
-    });
-
     commands.insert_resource(PathtracerPipelines {
+        scene_bind_group_layout: scene_bindings.bind_group_layout.clone(),
         bind_group_layout,
-        pipeline,
+        shader: load_embedded_asset!(asset_server.as_ref(), "pathtracer.wesl"),
+        pipelines: HashMap::default(),
     });
 }
 
@@ -83,6 +111,7 @@ pub fn pathtracer(
         Option<&DynamicUniformIndex<GpuAtmosphere>>,
     )>,
     pathtracer_pipelines: Option<Res<PathtracerPipelines>>,
+    experiment: Res<SolariExperiment>,
     pipeline_cache: Res<PipelineCache>,
     scene_bindings: Res<RaytracingSceneBindings>,
     view_uniforms: Res<ViewUniforms>,
@@ -103,9 +132,12 @@ pub fn pathtracer(
     let Some(pathtracer_pipelines) = pathtracer_pipelines else {
         return;
     };
+    let Some(&pipeline_id) = pathtracer_pipelines.pipelines.get(&*experiment) else {
+        return;
+    };
 
     let (Some(pipeline), Some(scene_bind_group), Some(viewport), Some(view_uniforms_binding)) = (
-        pipeline_cache.get_compute_pipeline(pathtracer_pipelines.pipeline),
+        pipeline_cache.get_ray_tracing_pipeline(pipeline_id),
         &scene_bindings.bind_group,
         camera.physical_viewport_size,
         view_uniforms.uniforms.binding(),
@@ -137,9 +169,8 @@ pub fn pathtracer(
         );
     }
 
-    let mut pass = command_encoder.begin_compute_pass(&ComputePassDescriptor {
+    let mut pass = command_encoder.begin_ray_tracing_pass(&RayTracingPassDescriptor {
         label: Some("pathtracer"),
-        timestamp_writes: None,
     });
     pass.set_pipeline(pipeline);
     pass.set_bind_group(0, scene_bind_group, &[]);
@@ -148,5 +179,5 @@ pub fn pathtracer(
         &bind_group,
         &[view_uniform_offset.offset, atmosphere.offset],
     );
-    pass.dispatch_workgroups(viewport.x.div_ceil(8), viewport.y.div_ceil(8), 1);
+    pass.trace_rays(viewport.x, viewport.y, 1);
 }

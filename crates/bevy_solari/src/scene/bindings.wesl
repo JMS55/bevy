@@ -179,8 +179,12 @@ fn trace_ray_previous_frame(ray_origin: vec3<f32>, ray_direction: vec3<f32>, ray
 }
 
 fn passes_alpha_test(candidate: RayIntersection) -> bool {
-    let barycentrics = vec3(1.0 - candidate.barycentrics.x - candidate.barycentrics.y, candidate.barycentrics);
-    return !resolve_triangle_data_full(candidate.instance_custom_data, candidate.primitive_index, barycentrics, vec3(0.0), 0.0).material.alpha_masked_out;
+    return passes_alpha_test_at(candidate.instance_custom_data, candidate.primitive_index, candidate.barycentrics);
+}
+
+fn passes_alpha_test_at(instance_id: u32, triangle_id: u32, hit_barycentrics: vec2<f32>) -> bool {
+    let barycentrics = vec3(1.0 - hit_barycentrics.x - hit_barycentrics.y, hit_barycentrics);
+    return !resolve_triangle_data_full(instance_id, triangle_id, barycentrics, vec3(0.0), 0.0).material.alpha_masked_out;
 }
 
 fn sample_texture(id: u32, uv: vec2<f32>, texture_lod: f32) -> vec4<f32> {
@@ -253,16 +257,20 @@ fn resolve_material(material: Material, uv: vec2<f32>, texture_lod: f32) -> Reso
 }
 
 fn resolve_ray_hit_full(ray_hit: RayIntersection, wo: vec3<f32>, ray_cone_width: f32) -> ResolvedRayHitFull {
-    let barycentrics = vec3(1.0 - ray_hit.barycentrics.x - ray_hit.barycentrics.y, ray_hit.barycentrics);
-    var resolved = resolve_triangle_data_full(ray_hit.instance_custom_data, ray_hit.primitive_index, barycentrics, -wo, ray_cone_width);
+    return resolve_ray_hit_full_at(ray_hit.instance_custom_data, ray_hit.primitive_index, ray_hit.barycentrics, ray_hit.front_face, wo, ray_cone_width);
+}
+
+fn resolve_ray_hit_full_at(instance_id: u32, triangle_id: u32, hit_barycentrics: vec2<f32>, front_face: bool, wo: vec3<f32>, ray_cone_width: f32) -> ResolvedRayHitFull {
+    let barycentrics = vec3(1.0 - hit_barycentrics.x - hit_barycentrics.y, hit_barycentrics);
+    var resolved = resolve_triangle_data_full(instance_id, triangle_id, barycentrics, -wo, ray_cone_width);
 
     // Orient curvature towards the side the ray arrived on
-    if !ray_hit.front_face {
+    if !front_face {
         resolved.curvature = -resolved.curvature;
     }
 
     // Flip normals for backfacing hits of double sided materials
-    if !ray_hit.front_face && resolved.double_sided {
+    if !front_face && resolved.double_sided {
         resolved.world_normal = -resolved.world_normal;
         resolved.geometric_world_normal = -resolved.geometric_world_normal;
 
@@ -271,7 +279,7 @@ fn resolve_ray_hit_full(ray_hit: RayIntersection, wo: vec3<f32>, ray_cone_width:
     }
 
     // Only bend the normal when hitting the front of a triangle
-    if ray_hit.front_face || resolved.double_sided {
+    if front_face || resolved.double_sided {
         resolved.world_normal = bend_normal_towards_viewer(resolved.world_normal, wo);
     }
 

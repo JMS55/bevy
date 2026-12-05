@@ -77,7 +77,7 @@ image = { version = "0.25.2", default-features = false }
 # misc
 bitflags = { version = "2.3", features = ["serde"] }
 bytemuck = { version = "1.5" }
-wgpu-types = { version = "30", git = "https://github.com/gfx-rs/wgpu.git", rev = "bfa9aff16046e7e248e58129369d4bffeeb33d8d", default-features = false, features = [
+wgpu-types = { version = "31", default-features = false, features = [
   "serde",
 ] }
 serde = { version = "1", features = ["derive"] }

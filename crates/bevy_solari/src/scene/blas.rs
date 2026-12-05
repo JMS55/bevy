@@ -161,6 +161,10 @@ impl BlasOpacity {
     fn geometry_flags(self) -> AccelerationStructureGeometryFlags {
         match self {
             Self::Opaque => AccelerationStructureGeometryFlags::OPAQUE,
+            // Startup-only experiment switch, see `experiment::no_duplicate_any_hit`
+            Self::NonOpaque if crate::experiment::no_duplicate_any_hit() => {
+                AccelerationStructureGeometryFlags::NO_DUPLICATE_ANY_HIT_INVOCATION
+            }
             Self::NonOpaque => AccelerationStructureGeometryFlags::empty(),
         }
     }

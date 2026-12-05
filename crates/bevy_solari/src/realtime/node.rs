@@ -5,6 +5,7 @@ use super::{
     },
     SolariLighting,
 };
+use crate::experiment::SolariExperiment;
 use crate::scene::{AtmosphereBindings, RaytracingSceneBindings};
 #[cfg(all(feature = "dlss", not(feature = "force_disable_dlss")))]
 use bevy_anti_alias::dlss::ViewDlssRayReconstructionTextures;
@@ -23,8 +24,10 @@ use bevy_render::{
             uniform_buffer, uniform_buffer_sized,
         },
         BindGroupEntries, BindGroupLayoutDescriptor, BindGroupLayoutEntries,
-        CachedComputePipelineId, ComputePassDescriptor, ComputePipelineDescriptor, LoadOp,
-        PipelineCache, RenderPassDescriptor, SamplerBindingType, ShaderStages,
+        CachedComputePipelineId, CachedRayTracingPipelineId, ComputePassDescriptor,
+        ComputePipeline, ComputePipelineDescriptor, LoadOp, PipelineCache,
+        RayTracingPassDescriptor, RayTracingPipeline, RayTracingPipelineDescriptor,
+        RenderPassDescriptor, SamplerBindingType, ShaderStages,
         StorageTextureAccess, TextureFormat, TextureFormatFeatureFlags, TextureSampleType,
     },
     renderer::{RenderAdapter, RenderContext, RenderDevice, ViewQuery},
@@ -32,22 +35,43 @@ use bevy_render::{
     view::{ViewTarget, ViewUniform, ViewUniformOffset, ViewUniforms},
 };
 use bevy_shader::{Shader, ShaderDefVal};
+use bevy_platform::collections::HashMap;
 use bevy_utils::default;
 
 /// Resource holding the Solari lighting pipeline configuration.
+///
+/// Pipelines are queued per [`SolariExperiment`] variant on first use, see
+/// [`prepare_solari_lighting_pipelines`].
 #[derive(Resource)]
 pub struct SolariLightingPipelines {
+    scene_bind_group_layout: BindGroupLayoutDescriptor,
     bind_group_layout: BindGroupLayoutDescriptor,
     bind_group_layout_restir: BindGroupLayoutDescriptor,
     bind_group_layout_world_cache_active_cells_dispatch: BindGroupLayoutDescriptor,
     #[cfg(all(feature = "dlss", not(feature = "force_disable_dlss")))]
     bind_group_layout_resolve_dlss_rr_textures: BindGroupLayoutDescriptor,
+    motion_vectors_storage_read_write: bool,
+    shaders: SolariLightingShaders,
+    sets: HashMap<SolariExperiment, PipelineSet>,
+}
+
+struct SolariLightingShaders {
+    world_cache_compact: Handle<Shader>,
+    world_cache_update: Handle<Shader>,
+    presample_light_tiles: Handle<Shader>,
+    restir: Handle<Shader>,
+    no_restir: Handle<Shader>,
+    #[cfg(all(feature = "dlss", not(feature = "force_disable_dlss")))]
+    resolve_dlss_rr_textures: Handle<Shader>,
+}
+
+struct PipelineSet {
     decay_world_cache_pipeline: CachedComputePipelineId,
     compact_world_cache_single_block_pipeline: CachedComputePipelineId,
     compact_world_cache_blocks_pipeline: CachedComputePipelineId,
     compact_world_cache_write_active_cells_pipeline: CachedComputePipelineId,
-    update_world_cache_pipeline: CachedComputePipelineId,
-    update_world_cache_force_opaque_pipeline: CachedComputePipelineId,
+    update_world_cache_pipeline: StagePipelineId,
+    update_world_cache_force_opaque_pipeline: StagePipelineId,
     presample_light_tiles_pipeline: CachedComputePipelineId,
     restir: RestirPipelines,
     no_restir: NoRestirPipelines,
@@ -56,17 +80,43 @@ pub struct SolariLightingPipelines {
 }
 
 struct RestirPipelines {
-    initial: CachedComputePipelineId,
+    initial: CachedRayTracingPipelineId,
     #[cfg(all(feature = "dlss", not(feature = "force_disable_dlss")))]
-    initial_with_psr: CachedComputePipelineId,
-    temporal: CachedComputePipelineId,
-    spatial_and_shade: CachedComputePipelineId,
+    initial_with_psr: CachedRayTracingPipelineId,
+    temporal: StagePipelineId,
+    spatial_and_shade: StagePipelineId,
 }
 
 struct NoRestirPipelines {
-    initial_and_shade: CachedComputePipelineId,
+    initial_and_shade: CachedRayTracingPipelineId,
     #[cfg(all(feature = "dlss", not(feature = "force_disable_dlss")))]
-    initial_and_shade_with_psr: CachedComputePipelineId,
+    initial_and_shade_with_psr: CachedRayTracingPipelineId,
+}
+
+/// A pass that an experiment variant runs either as a compute or as a ray tracing pipeline.
+#[derive(Clone, Copy)]
+enum StagePipelineId {
+    Compute(CachedComputePipelineId),
+    RayTracing(CachedRayTracingPipelineId),
+}
+
+#[derive(Clone, Copy)]
+enum StagePipeline<'a> {
+    Compute(&'a ComputePipeline),
+    RayTracing(&'a RayTracingPipeline),
+}
+
+impl StagePipelineId {
+    fn get(self, pipeline_cache: &PipelineCache) -> Option<StagePipeline<'_>> {
+        match self {
+            Self::Compute(id) => pipeline_cache
+                .get_compute_pipeline(id)
+                .map(StagePipeline::Compute),
+            Self::RayTracing(id) => pipeline_cache
+                .get_ray_tracing_pipeline(id)
+                .map(StagePipeline::RayTracing),
+        }
+    }
 }
 
 #[cfg(any(not(feature = "dlss"), feature = "force_disable_dlss"))]
@@ -97,6 +147,7 @@ type SolariLightingViewQuery = (
 pub fn solari_lighting(
     view: ViewQuery<SolariLightingViewQuery>,
     solari_pipelines: Option<Res<SolariLightingPipelines>>,
+    experiment: Res<SolariExperiment>,
     pipeline_cache: Res<PipelineCache>,
     scene_bindings: Res<RaytracingSceneBindings>,
     view_uniforms: Res<ViewUniforms>,
@@ -133,12 +184,17 @@ pub fn solari_lighting(
     let Some(pipelines) = solari_pipelines else {
         return;
     };
-
-    let update_world_cache_pipeline_id = if solari_lighting.world_cache_force_opaque {
-        pipelines.update_world_cache_force_opaque_pipeline
-    } else {
-        pipelines.update_world_cache_pipeline
+    // Queued by prepare_solari_lighting_pipelines
+    let Some(set) = pipelines.sets.get(&*experiment) else {
+        return;
     };
+
+    let update_world_cache_pipeline_id =
+        if solari_lighting.world_cache_force_opaque && !experiment.world_cache_alpha_test {
+            set.update_world_cache_force_opaque_pipeline
+        } else {
+            set.update_world_cache_pipeline
+        };
 
     let restir = solari_lighting_resources.reservoirs.as_ref().zip(
         view_prepass_textures
@@ -149,35 +205,35 @@ pub fn solari_lighting(
     #[cfg(any(not(feature = "dlss"), feature = "force_disable_dlss"))]
     let (initial_pipeline_id, reuse_pipeline_ids) = if restir.is_some() {
         (
-            pipelines.restir.initial,
+            set.restir.initial,
             Some((
-                pipelines.restir.temporal,
-                pipelines.restir.spatial_and_shade,
+                set.restir.temporal,
+                set.restir.spatial_and_shade,
             )),
         )
     } else {
-        (pipelines.no_restir.initial_and_shade, None)
+        (set.no_restir.initial_and_shade, None)
     };
 
     #[cfg(all(feature = "dlss", not(feature = "force_disable_dlss")))]
     let (initial_pipeline_id, reuse_pipeline_ids) =
         match (restir.is_some(), view_dlss_rr_textures.is_some()) {
             (true, true) => (
-                pipelines.restir.initial_with_psr,
+                set.restir.initial_with_psr,
                 Some((
-                    pipelines.restir.temporal,
-                    pipelines.restir.spatial_and_shade,
+                    set.restir.temporal,
+                    set.restir.spatial_and_shade,
                 )),
             ),
             (true, false) => (
-                pipelines.restir.initial,
+                set.restir.initial,
                 Some((
-                    pipelines.restir.temporal,
-                    pipelines.restir.spatial_and_shade,
+                    set.restir.temporal,
+                    set.restir.spatial_and_shade,
                 )),
             ),
-            (false, true) => (pipelines.no_restir.initial_and_shade_with_psr, None),
-            (false, false) => (pipelines.no_restir.initial_and_shade, None),
+            (false, true) => (set.no_restir.initial_and_shade_with_psr, None),
+            (false, false) => (set.no_restir.initial_and_shade, None),
         };
 
     let (
@@ -195,14 +251,14 @@ pub fn solari_lighting(
         Some(view_uniforms_binding),
         Some(previous_view_uniforms_binding),
     ) = (
-        pipeline_cache.get_compute_pipeline(pipelines.decay_world_cache_pipeline),
-        pipeline_cache.get_compute_pipeline(pipelines.compact_world_cache_single_block_pipeline),
-        pipeline_cache.get_compute_pipeline(pipelines.compact_world_cache_blocks_pipeline),
+        pipeline_cache.get_compute_pipeline(set.decay_world_cache_pipeline),
+        pipeline_cache.get_compute_pipeline(set.compact_world_cache_single_block_pipeline),
+        pipeline_cache.get_compute_pipeline(set.compact_world_cache_blocks_pipeline),
         pipeline_cache
-            .get_compute_pipeline(pipelines.compact_world_cache_write_active_cells_pipeline),
-        pipeline_cache.get_compute_pipeline(update_world_cache_pipeline_id),
-        pipeline_cache.get_compute_pipeline(pipelines.presample_light_tiles_pipeline),
-        pipeline_cache.get_compute_pipeline(initial_pipeline_id),
+            .get_compute_pipeline(set.compact_world_cache_write_active_cells_pipeline),
+        update_world_cache_pipeline_id.get(&pipeline_cache),
+        pipeline_cache.get_compute_pipeline(set.presample_light_tiles_pipeline),
+        pipeline_cache.get_ray_tracing_pipeline(initial_pipeline_id),
         &scene_bindings.bind_group,
         view_prepass_textures.deferred_view(),
         view_prepass_textures.depth_only_view(),
@@ -218,8 +274,8 @@ pub fn solari_lighting(
 
     let reuse_pipelines = match reuse_pipeline_ids {
         Some((temporal_id, spatial_and_shade_id)) => match (
-            pipeline_cache.get_compute_pipeline(temporal_id),
-            pipeline_cache.get_compute_pipeline(spatial_and_shade_id),
+            temporal_id.get(&pipeline_cache),
+            spatial_and_shade_id.get(&pipeline_cache),
         ) {
             (Some(temporal), Some(spatial_and_shade)) => Some((temporal, spatial_and_shade)),
             _ => return,
@@ -229,7 +285,7 @@ pub fn solari_lighting(
 
     #[cfg(all(feature = "dlss", not(feature = "force_disable_dlss")))]
     let Some(resolve_dlss_rr_textures_pipeline) =
-        pipeline_cache.get_compute_pipeline(pipelines.resolve_dlss_rr_textures_pipeline)
+        pipeline_cache.get_compute_pipeline(set.resolve_dlss_rr_textures_pipeline)
     else {
         return;
     };
@@ -336,6 +392,10 @@ pub fn solari_lighting(
 
     let dx = solari_lighting_resources.view_size.x.div_ceil(8);
     let dy = solari_lighting_resources.view_size.y.div_ceil(8);
+    let (view_width, view_height) = (
+        solari_lighting_resources.view_size.x,
+        solari_lighting_resources.view_size.y,
+    );
 
     pass.set_bind_group(0, scene_bind_group, &[]);
     pass.set_bind_group(
@@ -360,8 +420,25 @@ pub fn solari_lighting(
     pass.dispatch_workgroups(LIGHT_TILE_BLOCKS as u32, 1, 1);
     d.end(&mut pass);
 
-    let d = diagnostics.time_span(&mut pass, "solari_lighting/world_cache");
+    drop(pass);
 
+    // The world cache span covers the compaction compute pass and the update ray tracing pass
+    let world_cache_span = diagnostics.time_span(command_encoder, "solari_lighting/world_cache");
+
+    let mut pass = command_encoder.begin_compute_pass(&ComputePassDescriptor {
+        label: Some("solari_lighting_world_cache_compact"),
+        timestamp_writes: None,
+    });
+    pass.set_bind_group(0, scene_bind_group, &[]);
+    pass.set_bind_group(
+        1,
+        &bind_group,
+        &[
+            view_uniform_offset.offset,
+            previous_view_uniform_offset.offset,
+            atmosphere.offset,
+        ],
+    );
     pass.set_bind_group(2, &bind_group_world_cache_active_cells_dispatch, &[]);
 
     pass.set_pipeline(decay_world_cache_pipeline);
@@ -376,48 +453,95 @@ pub fn solari_lighting(
     pass.set_pipeline(compact_world_cache_write_active_cells_pipeline);
     pass.dispatch_workgroups((WORLD_CACHE_SIZE / 1024) as u32, 1, 1);
 
-    pass.set_bind_group(2, None, &[]);
+    drop(pass);
 
-    pass.set_pipeline(update_world_cache_pipeline);
-    pass.dispatch_workgroups_indirect(
-        &solari_lighting_resources.world_cache_active_cells_dispatch,
-        0,
-    );
-
-    d.end(&mut pass);
-
-    let d = diagnostics.time_span(&mut pass, "solari_lighting/lighting");
-
-    if let Some(bind_group_restir) = &bind_group_restir {
-        pass.set_bind_group(
-            1,
-            bind_group_restir,
-            &[
-                view_uniform_offset.offset,
-                previous_view_uniform_offset.offset,
-                atmosphere.offset,
-            ],
-        );
+    let view_offsets = [
+        view_uniform_offset.offset,
+        previous_view_uniform_offset.offset,
+        atmosphere.offset,
+    ];
+    match update_world_cache_pipeline {
+        StagePipeline::Compute(update_world_cache_pipeline) => {
+            let mut pass = command_encoder.begin_compute_pass(&ComputePassDescriptor {
+                label: Some("solari_lighting_world_cache_update"),
+                timestamp_writes: None,
+            });
+            pass.set_bind_group(0, scene_bind_group, &[]);
+            pass.set_bind_group(1, &bind_group, &view_offsets);
+            pass.set_pipeline(update_world_cache_pipeline);
+            // The compaction pass writes the workgroup count as (ceil(update_count / 64), 1, 1)
+            pass.dispatch_workgroups_indirect(
+                &solari_lighting_resources.world_cache_active_cells_dispatch,
+                0,
+            );
+        }
+        StagePipeline::RayTracing(update_world_cache_pipeline) => {
+            let mut pass = command_encoder.begin_ray_tracing_pass(&RayTracingPassDescriptor {
+                label: Some("solari_lighting_world_cache_update"),
+            });
+            pass.set_bind_group(0, scene_bind_group, &[]);
+            pass.set_bind_group(1, &bind_group, &view_offsets);
+            pass.set_pipeline(update_world_cache_pipeline);
+            // The compaction pass writes the ray count as (64, ceil(update_count / 64), 1)
+            pass.trace_rays_indirect(
+                &solari_lighting_resources.world_cache_active_cells_dispatch,
+                0,
+            );
+        }
     }
 
+    world_cache_span.end(command_encoder);
+
+    let lighting_span = diagnostics.time_span(command_encoder, "solari_lighting/lighting");
+
+    // Per-pixel ray generation launch: 8x8 tiles of 64 consecutive launch ids with TILE_SWIZZLE
+    let (launch_x, launch_y) = if experiment.tile_swizzle {
+        (64, dx * dy)
+    } else {
+        (view_width, view_height)
+    };
+    let bind_group_1 = bind_group_restir.as_ref().unwrap_or(&bind_group);
+
+    let mut pass = command_encoder.begin_ray_tracing_pass(&RayTracingPassDescriptor {
+        label: Some("solari_lighting_lighting"),
+    });
+    pass.set_bind_group(0, scene_bind_group, &[]);
+    pass.set_bind_group(1, bind_group_1, &view_offsets);
     #[cfg(all(feature = "dlss", not(feature = "force_disable_dlss")))]
     if let Some(bind_group_resolve_dlss_rr_textures) = &bind_group_resolve_dlss_rr_textures {
         pass.set_bind_group(2, bind_group_resolve_dlss_rr_textures, &[]);
     }
     pass.set_pipeline(initial_pipeline);
-    pass.dispatch_workgroups(dx, dy, 1);
+    pass.trace_rays(launch_x, launch_y, 1);
 
+    let mut compute_reuse = Vec::new();
     if let Some((temporal_pipeline, spatial_and_shade_pipeline)) = reuse_pipelines {
-        pass.set_pipeline(temporal_pipeline);
-        pass.dispatch_workgroups(dx, dy, 1);
+        for pipeline in [temporal_pipeline, spatial_and_shade_pipeline] {
+            match pipeline {
+                StagePipeline::RayTracing(pipeline) => {
+                    pass.set_pipeline(pipeline);
+                    pass.trace_rays(launch_x, launch_y, 1);
+                }
+                StagePipeline::Compute(pipeline) => compute_reuse.push(pipeline),
+            }
+        }
+    }
+    drop(pass);
 
-        pass.set_pipeline(spatial_and_shade_pipeline);
-        pass.dispatch_workgroups(dx, dy, 1);
+    if !compute_reuse.is_empty() {
+        let mut pass = command_encoder.begin_compute_pass(&ComputePassDescriptor {
+            label: Some("solari_lighting_reuse"),
+            timestamp_writes: None,
+        });
+        pass.set_bind_group(0, scene_bind_group, &[]);
+        pass.set_bind_group(1, bind_group_1, &view_offsets);
+        for pipeline in compute_reuse {
+            pass.set_pipeline(pipeline);
+            pass.dispatch_workgroups(dx, dy, 1);
+        }
     }
 
-    d.end(&mut pass);
-
-    drop(pass);
+    lighting_span.end(command_encoder);
 
     // Active cell count readback.
     diagnostics.record_u32(
@@ -433,7 +557,6 @@ pub fn solari_lighting(
 /// Initializes the Solari lighting pipelines at render startup.
 pub fn init_solari_lighting_pipelines(
     mut commands: Commands,
-    pipeline_cache: Res<PipelineCache>,
     scene_bindings: Res<RaytracingSceneBindings>,
     asset_server: Res<AssetServer>,
     render_adapter: Res<RenderAdapter>,
@@ -451,7 +574,7 @@ pub fn init_solari_lighting_pipelines(
     let bind_group_layout = BindGroupLayoutDescriptor::new(
         "solari_lighting_bind_group_layout",
         &BindGroupLayoutEntries::sequential(
-            ShaderStages::COMPUTE,
+            ShaderStages::COMPUTE | ShaderStages::RAY_GENERATION,
             (
                 texture_storage_2d(TextureFormat::Rgba16Float, StorageTextureAccess::ReadWrite),
                 storage_buffer_sized(false, None),
@@ -473,7 +596,7 @@ pub fn init_solari_lighting_pipelines(
     let bind_group_layout_restir = BindGroupLayoutDescriptor::new(
         "solari_lighting_bind_group_layout_restir",
         &BindGroupLayoutEntries::sequential(
-            ShaderStages::COMPUTE,
+            ShaderStages::COMPUTE | ShaderStages::RAY_GENERATION,
             (
                 texture_storage_2d(TextureFormat::Rgba16Float, StorageTextureAccess::ReadWrite),
                 storage_buffer_sized(false, None),
@@ -498,14 +621,17 @@ pub fn init_solari_lighting_pipelines(
 
     let bind_group_layout_world_cache_active_cells_dispatch = BindGroupLayoutDescriptor::new(
         "solari_lighting_bind_group_layout_world_cache_active_cells_dispatch",
-        &BindGroupLayoutEntries::single(ShaderStages::COMPUTE, storage_buffer_sized(false, None)),
+        &BindGroupLayoutEntries::single(
+            ShaderStages::COMPUTE | ShaderStages::RAY_GENERATION,
+            storage_buffer_sized(false, None),
+        ),
     );
 
     #[cfg(all(feature = "dlss", not(feature = "force_disable_dlss")))]
     let bind_group_layout_resolve_dlss_rr_textures = BindGroupLayoutDescriptor::new(
         "solari_lighting_bind_group_layout_resolve_dlss_rr_textures",
         &BindGroupLayoutEntries::sequential(
-            ShaderStages::COMPUTE,
+            ShaderStages::COMPUTE | ShaderStages::RAY_GENERATION,
             (
                 texture_storage_2d(TextureFormat::Rgba8Unorm, StorageTextureAccess::WriteOnly),
                 texture_storage_2d(TextureFormat::Rgba8Unorm, StorageTextureAccess::WriteOnly),
@@ -516,194 +642,332 @@ pub fn init_solari_lighting_pipelines(
         ),
     );
 
-    let create_pipeline = |label: &'static str,
-                           entry_point: &'static str,
-                           shader: Handle<Shader>,
-                           restir: bool,
-                           extra_bind_group: ExtraBindGroup,
-                           extra_shader_defs: Vec<ShaderDefVal>| {
-        let group_1 = if restir {
-            &bind_group_layout_restir
-        } else {
-            &bind_group_layout
-        };
-        let mut layout = vec![scene_bindings.bind_group_layout.clone(), group_1.clone()];
-        match extra_bind_group {
-            ExtraBindGroup::None => {}
-            ExtraBindGroup::WorldCacheDispatch => {
-                layout.push(bind_group_layout_world_cache_active_cells_dispatch.clone());
-            }
-            #[cfg(all(feature = "dlss", not(feature = "force_disable_dlss")))]
-            ExtraBindGroup::DlssRrGuideBuffers => {
-                layout.push(bind_group_layout_resolve_dlss_rr_textures.clone());
-            }
-        }
-
-        let mut shader_defs = vec![ShaderDefVal::UInt(
-            "WORLD_CACHE_SIZE".into(),
-            WORLD_CACHE_SIZE as u32,
-        )];
-        if motion_vectors_storage_read_write {
-            shader_defs.push("MOTION_VECTORS_READ_WRITE".into());
-        }
-        if restir {
-            shader_defs.push("RESTIR".into());
-        }
-        match extra_bind_group {
-            ExtraBindGroup::None => {}
-            ExtraBindGroup::WorldCacheDispatch => {
-                shader_defs.push("WORLD_CACHE_NON_ATOMIC_LIFE_BUFFER".into());
-            }
-            #[cfg(all(feature = "dlss", not(feature = "force_disable_dlss")))]
-            ExtraBindGroup::DlssRrGuideBuffers => {
-                shader_defs.push("DLSS_RR_GUIDE_BUFFERS".into());
-            }
-        }
-        shader_defs.extend_from_slice(&extra_shader_defs);
-
-        pipeline_cache.queue_compute_pipeline(ComputePipelineDescriptor {
-            label: Some(label.into()),
-            layout,
-            shader,
-            shader_defs,
-            entry_point: Some(entry_point.into()),
-            ..default()
-        })
-    };
-
     commands.insert_resource(SolariLightingPipelines {
-        bind_group_layout: bind_group_layout.clone(),
-        bind_group_layout_restir: bind_group_layout_restir.clone(),
-        bind_group_layout_world_cache_active_cells_dispatch:
-            bind_group_layout_world_cache_active_cells_dispatch.clone(),
+        scene_bind_group_layout: scene_bindings.bind_group_layout.clone(),
+        bind_group_layout,
+        bind_group_layout_restir,
+        bind_group_layout_world_cache_active_cells_dispatch,
         #[cfg(all(feature = "dlss", not(feature = "force_disable_dlss")))]
-        bind_group_layout_resolve_dlss_rr_textures: bind_group_layout_resolve_dlss_rr_textures
-            .clone(),
-        decay_world_cache_pipeline: create_pipeline(
-            "solari_lighting_decay_world_cache_pipeline",
-            "decay_world_cache",
-            load_embedded_asset!(asset_server.as_ref(), "world_cache_compact.wesl"),
-            false,
-            ExtraBindGroup::WorldCacheDispatch,
-            vec![],
-        ),
-        compact_world_cache_single_block_pipeline: create_pipeline(
-            "solari_lighting_compact_world_cache_single_block_pipeline",
-            "compact_world_cache_single_block",
-            load_embedded_asset!(asset_server.as_ref(), "world_cache_compact.wesl"),
-            false,
-            ExtraBindGroup::WorldCacheDispatch,
-            vec![],
-        ),
-        compact_world_cache_blocks_pipeline: create_pipeline(
-            "solari_lighting_compact_world_cache_blocks_pipeline",
-            "compact_world_cache_blocks",
-            load_embedded_asset!(asset_server.as_ref(), "world_cache_compact.wesl"),
-            false,
-            ExtraBindGroup::WorldCacheDispatch,
-            vec![],
-        ),
-        compact_world_cache_write_active_cells_pipeline: create_pipeline(
-            "solari_lighting_compact_world_cache_write_active_cells_pipeline",
-            "compact_world_cache_write_active_cells",
-            load_embedded_asset!(asset_server.as_ref(), "world_cache_compact.wesl"),
-            false,
-            ExtraBindGroup::WorldCacheDispatch,
-            vec![],
-        ),
-        update_world_cache_pipeline: create_pipeline(
-            "solari_lighting_update_world_cache_pipeline",
-            "update_world_cache",
-            load_embedded_asset!(asset_server.as_ref(), "world_cache_update.wesl"),
-            false,
-            ExtraBindGroup::None,
-            vec!["WORLD_CACHE_QUERY_ATOMIC_MAX_LIFETIME".into()],
-        ),
-        update_world_cache_force_opaque_pipeline: create_pipeline(
-            "solari_lighting_update_world_cache_force_opaque_pipeline",
-            "update_world_cache",
-            load_embedded_asset!(asset_server.as_ref(), "world_cache_update.wesl"),
-            false,
-            ExtraBindGroup::None,
-            vec![
-                "WORLD_CACHE_QUERY_ATOMIC_MAX_LIFETIME".into(),
-                "WORLD_CACHE_FORCE_OPAQUE".into(),
-            ],
-        ),
-        presample_light_tiles_pipeline: create_pipeline(
-            "solari_lighting_presample_light_tiles_pipeline",
-            "presample_light_tiles",
-            load_embedded_asset!(asset_server.as_ref(), "presample_light_tiles.wesl"),
-            false,
-            ExtraBindGroup::None,
-            vec![],
-        ),
-        restir: RestirPipelines {
-            initial: create_pipeline(
-                "solari_lighting_restir_initial_pipeline",
-                "initial",
-                load_embedded_asset!(asset_server.as_ref(), "restir.wesl"),
-                true,
-                ExtraBindGroup::None,
-                vec![],
+        bind_group_layout_resolve_dlss_rr_textures,
+        motion_vectors_storage_read_write,
+        shaders: SolariLightingShaders {
+            world_cache_compact: load_embedded_asset!(
+                asset_server.as_ref(),
+                "world_cache_compact.wesl"
             ),
+            world_cache_update: load_embedded_asset!(
+                asset_server.as_ref(),
+                "world_cache_update.wesl"
+            ),
+            presample_light_tiles: load_embedded_asset!(
+                asset_server.as_ref(),
+                "presample_light_tiles.wesl"
+            ),
+            restir: load_embedded_asset!(asset_server.as_ref(), "restir.wesl"),
+            no_restir: load_embedded_asset!(asset_server.as_ref(), "no_restir.wesl"),
             #[cfg(all(feature = "dlss", not(feature = "force_disable_dlss")))]
-            initial_with_psr: create_pipeline(
-                "solari_lighting_restir_initial_with_psr_pipeline",
-                "initial",
-                load_embedded_asset!(asset_server.as_ref(), "restir.wesl"),
-                true,
-                ExtraBindGroup::DlssRrGuideBuffers,
-                vec![],
-            ),
-            temporal: create_pipeline(
-                "solari_lighting_restir_temporal_pipeline",
-                "temporal",
-                load_embedded_asset!(asset_server.as_ref(), "restir.wesl"),
-                true,
-                ExtraBindGroup::None,
-                vec![],
-            ),
-            spatial_and_shade: create_pipeline(
-                "solari_lighting_restir_spatial_and_shade_pipeline",
-                "spatial_and_shade",
-                load_embedded_asset!(asset_server.as_ref(), "restir.wesl"),
-                true,
-                ExtraBindGroup::None,
-                vec!["SPATIAL_MERGE".into()],
+            resolve_dlss_rr_textures: load_embedded_asset!(
+                asset_server.as_ref(),
+                "resolve_dlss_rr_textures.wesl"
             ),
         },
-        no_restir: NoRestirPipelines {
-            initial_and_shade: create_pipeline(
-                "solari_lighting_initial_and_shade_pipeline",
-                "initial_and_shade",
-                load_embedded_asset!(asset_server.as_ref(), "no_restir.wesl"),
-                false,
-                ExtraBindGroup::None,
-                vec![],
-            ),
-            #[cfg(all(feature = "dlss", not(feature = "force_disable_dlss")))]
-            initial_and_shade_with_psr: create_pipeline(
-                "solari_lighting_initial_and_shade_with_psr_pipeline",
-                "initial_and_shade",
-                load_embedded_asset!(asset_server.as_ref(), "no_restir.wesl"),
-                false,
-                ExtraBindGroup::DlssRrGuideBuffers,
-                vec![],
-            ),
-        },
-        #[cfg(all(feature = "dlss", not(feature = "force_disable_dlss")))]
-        resolve_dlss_rr_textures_pipeline: create_pipeline(
-            "solari_lighting_resolve_dlss_rr_textures_pipeline",
-            "resolve_dlss_rr_textures",
-            load_embedded_asset!(asset_server.as_ref(), "resolve_dlss_rr_textures.wesl"),
-            false,
-            ExtraBindGroup::DlssRrGuideBuffers,
-            vec![],
-        ),
+        sets: HashMap::default(),
     });
 }
 
+/// Queues the pipelines of the current [`SolariExperiment`] variant the first time it is used.
+pub fn prepare_solari_lighting_pipelines(
+    pipelines: Option<ResMut<SolariLightingPipelines>>,
+    experiment: Res<SolariExperiment>,
+    pipeline_cache: Res<PipelineCache>,
+) {
+    let Some(mut pipelines) = pipelines else {
+        return;
+    };
+    if !pipelines.sets.contains_key(&*experiment) {
+        let set = pipelines.queue_pipeline_set(&experiment, &pipeline_cache);
+        pipelines.sets.insert(experiment.clone(), set);
+    }
+}
+
+/// How a pass runs in an experiment variant.
+#[derive(Clone, Copy, PartialEq)]
+enum Stage {
+    Compute,
+    RayTracing,
+}
+
+impl SolariLightingPipelines {
+    fn queue_pipeline_set(
+        &self,
+        experiment: &SolariExperiment,
+        pipeline_cache: &PipelineCache,
+    ) -> PipelineSet {
+        let layout_and_shader_defs = |restir: bool,
+                                      extra_bind_group: ExtraBindGroup,
+                                      extra_shader_defs: Vec<ShaderDefVal>,
+                                      stage: Stage| {
+            let group_1 = if restir {
+                &self.bind_group_layout_restir
+            } else {
+                &self.bind_group_layout
+            };
+            let mut layout = vec![self.scene_bind_group_layout.clone(), group_1.clone()];
+            match extra_bind_group {
+                ExtraBindGroup::None => {}
+                ExtraBindGroup::WorldCacheDispatch => {
+                    layout.push(self.bind_group_layout_world_cache_active_cells_dispatch.clone());
+                }
+                #[cfg(all(feature = "dlss", not(feature = "force_disable_dlss")))]
+                ExtraBindGroup::DlssRrGuideBuffers => {
+                    layout.push(self.bind_group_layout_resolve_dlss_rr_textures.clone());
+                }
+            }
+
+            let mut shader_defs = vec![ShaderDefVal::UInt(
+                "WORLD_CACHE_SIZE".into(),
+                WORLD_CACHE_SIZE as u32,
+            )];
+            if self.motion_vectors_storage_read_write {
+                shader_defs.push("MOTION_VECTORS_READ_WRITE".into());
+            }
+            if restir {
+                shader_defs.push("RESTIR".into());
+            }
+            match extra_bind_group {
+                ExtraBindGroup::None => {}
+                ExtraBindGroup::WorldCacheDispatch => {
+                    shader_defs.push("WORLD_CACHE_NON_ATOMIC_LIFE_BUFFER".into());
+                }
+                #[cfg(all(feature = "dlss", not(feature = "force_disable_dlss")))]
+                ExtraBindGroup::DlssRrGuideBuffers => {
+                    shader_defs.push("DLSS_RR_GUIDE_BUFFERS".into());
+                }
+            }
+            shader_defs.extend_from_slice(&extra_shader_defs);
+            shader_defs.extend(experiment.shader_defs(stage == Stage::Compute));
+            if experiment.compute_world_cache {
+                shader_defs.push("WORLD_CACHE_UPDATE_COMPUTE".into());
+            }
+
+            (layout, shader_defs)
+        };
+
+        let create_pipeline = |label: &'static str,
+                               entry_point: &'static str,
+                               shader: &Handle<Shader>,
+                               restir: bool,
+                               extra_bind_group: ExtraBindGroup,
+                               extra_shader_defs: Vec<ShaderDefVal>| {
+            let (layout, shader_defs) =
+                layout_and_shader_defs(restir, extra_bind_group, extra_shader_defs, Stage::Compute);
+            pipeline_cache.queue_compute_pipeline(ComputePipelineDescriptor {
+                label: Some(label.into()),
+                layout,
+                shader: shader.clone(),
+                shader_defs,
+                entry_point: Some(entry_point.into()),
+                ..default()
+            })
+        };
+
+        let create_ray_tracing_pipeline = |label: &'static str,
+                                           entry_point: &'static str,
+                                           shader: &Handle<Shader>,
+                                           restir: bool,
+                                           extra_bind_group: ExtraBindGroup,
+                                           extra_shader_defs: Vec<ShaderDefVal>| {
+            let (layout, shader_defs) = layout_and_shader_defs(
+                restir,
+                extra_bind_group,
+                extra_shader_defs,
+                Stage::RayTracing,
+            );
+            pipeline_cache.queue_ray_tracing_pipeline(RayTracingPipelineDescriptor {
+                label: Some(label.into()),
+                layout,
+                shader: shader.clone(),
+                shader_defs,
+                ray_generation_entry_point: entry_point.into(),
+                miss_entry_point: "miss".into(),
+                hit_groups: experiment.hit_groups(),
+                // Hit objects are traced and executed from ray generation only
+                max_recursion_depth: 1,
+                ..default()
+            })
+        };
+
+        let create_stage_pipeline = |stage: Stage,
+                                     label: &'static str,
+                                     entry_point: &'static str,
+                                     shader: &Handle<Shader>,
+                                     restir: bool,
+                                     extra_bind_group: ExtraBindGroup,
+                                     extra_shader_defs: Vec<ShaderDefVal>| {
+            match stage {
+                Stage::Compute => StagePipelineId::Compute(create_pipeline(
+                    label,
+                    entry_point,
+                    shader,
+                    restir,
+                    extra_bind_group,
+                    extra_shader_defs,
+                )),
+                Stage::RayTracing => StagePipelineId::RayTracing(create_ray_tracing_pipeline(
+                    label,
+                    entry_point,
+                    shader,
+                    restir,
+                    extra_bind_group,
+                    extra_shader_defs,
+                )),
+            }
+        };
+
+        let world_cache_stage = if experiment.compute_world_cache {
+            Stage::Compute
+        } else {
+            Stage::RayTracing
+        };
+        let reuse_stage = if experiment.compute_reuse {
+            Stage::Compute
+        } else {
+            Stage::RayTracing
+        };
+        let shaders = &self.shaders;
+
+        PipelineSet {
+            decay_world_cache_pipeline: create_pipeline(
+                "solari_lighting_decay_world_cache_pipeline",
+                "decay_world_cache",
+                &shaders.world_cache_compact,
+                false,
+                ExtraBindGroup::WorldCacheDispatch,
+                vec![],
+            ),
+            compact_world_cache_single_block_pipeline: create_pipeline(
+                "solari_lighting_compact_world_cache_single_block_pipeline",
+                "compact_world_cache_single_block",
+                &shaders.world_cache_compact,
+                false,
+                ExtraBindGroup::WorldCacheDispatch,
+                vec![],
+            ),
+            compact_world_cache_blocks_pipeline: create_pipeline(
+                "solari_lighting_compact_world_cache_blocks_pipeline",
+                "compact_world_cache_blocks",
+                &shaders.world_cache_compact,
+                false,
+                ExtraBindGroup::WorldCacheDispatch,
+                vec![],
+            ),
+            compact_world_cache_write_active_cells_pipeline: create_pipeline(
+                "solari_lighting_compact_world_cache_write_active_cells_pipeline",
+                "compact_world_cache_write_active_cells",
+                &shaders.world_cache_compact,
+                false,
+                ExtraBindGroup::WorldCacheDispatch,
+                vec![],
+            ),
+            update_world_cache_pipeline: create_stage_pipeline(
+                world_cache_stage,
+                "solari_lighting_update_world_cache_pipeline",
+                "update_world_cache",
+                &shaders.world_cache_update,
+                false,
+                ExtraBindGroup::None,
+                vec!["WORLD_CACHE_QUERY_ATOMIC_MAX_LIFETIME".into()],
+            ),
+            update_world_cache_force_opaque_pipeline: create_stage_pipeline(
+                world_cache_stage,
+                "solari_lighting_update_world_cache_force_opaque_pipeline",
+                "update_world_cache",
+                &shaders.world_cache_update,
+                false,
+                ExtraBindGroup::None,
+                vec![
+                    "WORLD_CACHE_QUERY_ATOMIC_MAX_LIFETIME".into(),
+                    "WORLD_CACHE_FORCE_OPAQUE".into(),
+                ],
+            ),
+            presample_light_tiles_pipeline: create_pipeline(
+                "solari_lighting_presample_light_tiles_pipeline",
+                "presample_light_tiles",
+                &shaders.presample_light_tiles,
+                false,
+                ExtraBindGroup::None,
+                vec![],
+            ),
+            restir: RestirPipelines {
+                initial: create_ray_tracing_pipeline(
+                    "solari_lighting_restir_initial_pipeline",
+                    "initial",
+                    &shaders.restir,
+                    true,
+                    ExtraBindGroup::None,
+                    vec![],
+                ),
+                #[cfg(all(feature = "dlss", not(feature = "force_disable_dlss")))]
+                initial_with_psr: create_ray_tracing_pipeline(
+                    "solari_lighting_restir_initial_with_psr_pipeline",
+                    "initial",
+                    &shaders.restir,
+                    true,
+                    ExtraBindGroup::DlssRrGuideBuffers,
+                    vec![],
+                ),
+                temporal: create_stage_pipeline(
+                    reuse_stage,
+                    "solari_lighting_restir_temporal_pipeline",
+                    "temporal",
+                    &shaders.restir,
+                    true,
+                    ExtraBindGroup::None,
+                    vec![],
+                ),
+                spatial_and_shade: create_stage_pipeline(
+                    reuse_stage,
+                    "solari_lighting_restir_spatial_and_shade_pipeline",
+                    "spatial_and_shade",
+                    &shaders.restir,
+                    true,
+                    ExtraBindGroup::None,
+                    vec!["SPATIAL_MERGE".into()],
+                ),
+            },
+            no_restir: NoRestirPipelines {
+                initial_and_shade: create_ray_tracing_pipeline(
+                    "solari_lighting_initial_and_shade_pipeline",
+                    "initial_and_shade",
+                    &shaders.no_restir,
+                    false,
+                    ExtraBindGroup::None,
+                    vec![],
+                ),
+                #[cfg(all(feature = "dlss", not(feature = "force_disable_dlss")))]
+                initial_and_shade_with_psr: create_ray_tracing_pipeline(
+                    "solari_lighting_initial_and_shade_with_psr_pipeline",
+                    "initial_and_shade",
+                    &shaders.no_restir,
+                    false,
+                    ExtraBindGroup::DlssRrGuideBuffers,
+                    vec![],
+                ),
+            },
+            #[cfg(all(feature = "dlss", not(feature = "force_disable_dlss")))]
+            resolve_dlss_rr_textures_pipeline: create_pipeline(
+                "solari_lighting_resolve_dlss_rr_textures_pipeline",
+                "resolve_dlss_rr_textures",
+                &shaders.resolve_dlss_rr_textures,
+                false,
+                ExtraBindGroup::DlssRrGuideBuffers,
+                vec![],
+            ),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
 enum ExtraBindGroup {
     None,
     WorldCacheDispatch,

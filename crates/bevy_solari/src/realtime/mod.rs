@@ -34,7 +34,7 @@ use bevy_render::{
 };
 use bevy_shader::load_shader_library;
 use extract::extract_solari_lighting;
-use node::{init_solari_lighting_pipelines, solari_lighting};
+use node::{init_solari_lighting_pipelines, prepare_solari_lighting_pipelines, solari_lighting};
 use prepare::{
     prepare_solari_lighting_resources, setup_raytracing_scene_needs_previous_frame_data,
 };
@@ -49,6 +49,7 @@ pub struct SolariLightingPlugin;
 impl Plugin for SolariLightingPlugin {
     fn build(&self, app: &mut App) {
         load_shader_library!(app, "gbuffer_utils.wesl");
+        load_shader_library!(app, "launch.wesl");
         load_shader_library!(app, "bindings.wesl");
         load_shader_library!(app, "presample_light_tiles.wesl");
         load_shader_library!(app, "light_candidates.wesl");
@@ -96,6 +97,7 @@ impl Plugin for SolariLightingPlugin {
                 Render,
                 (
                     prepare_solari_lighting_resources,
+                    prepare_solari_lighting_pipelines,
                     setup_raytracing_scene_needs_previous_frame_data
                         .before(prepare_raytracing_scene_resources),
                 )

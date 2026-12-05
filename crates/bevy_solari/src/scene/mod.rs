@@ -48,6 +48,9 @@ impl Plugin for RaytracingScenePlugin {
         load_shader_library!(app, "atmosphere.wesl");
         load_shader_library!(app, "ray_cone.wesl");
         load_shader_library!(app, "sampling.wesl");
+        load_shader_library!(app, "shading_ray.wesl");
+
+        app.insert_resource(crate::experiment::SolariExperiment::from_env());
         embedded_asset!(app, "binder/setup_tlas_instances.wesl");
     }
 
@@ -70,6 +73,7 @@ impl Plugin for RaytracingScenePlugin {
             .extra_buffer_usages |= BufferUsages::BLAS_INPUT | BufferUsages::STORAGE;
 
         render_app
+            .insert_resource(crate::experiment::SolariExperiment::from_env())
             .init_resource::<ExtractedEnvironmentMapLight>()
             .init_gpu_resource::<BlasManager>()
             .init_gpu_resource::<StandardMaterialAssets>()
@@ -88,6 +92,7 @@ impl Plugin for RaytracingScenePlugin {
                     extract_raytracing_spot_lights,
                     extract_raytracing_rect_lights,
                     extract_raytracing_environment_map_light,
+                    crate::experiment::extract_solari_experiment,
                 ),
             )
             .add_systems(

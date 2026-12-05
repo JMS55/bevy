@@ -1,19 +1,48 @@
+import package::scene::bindings::passes_alpha_test_at;
 import bevy_core_pipeline::tonemapping::tonemapping_luminance as luminance;
 import bevy_pbr::render::utils::{rand_f, rand_vec2f};
 import bevy_render::view::View;
 import package::scene::brdf::{evaluate_brdf, evaluate_and_sample_brdf, brdf_pdf, F_AB};
 import package::scene::sampling::{sample_random_light, random_emissive_light_pdf, power_heuristic, sample_environment_map_light};
-import package::scene::bindings::{trace_ray, resolve_ray_hit_full, RAY_T_MIN, RAY_T_MAX, MIRROR_ROUGHNESS_THRESHOLD};
+import package::scene::bindings::{RAY_T_MIN, RAY_T_MAX, MIRROR_ROUGHNESS_THRESHOLD};
+import package::scene::shading_ray::{ShadingPayload, shading_closest_hit, shading_miss, trace_shading_ray};
 import package::scene::ray_cone::{ray_cone_from_camera, ray_cone_propagate, ray_cone_scatter};
 
 enable wgpu_ray_query;
+enable wgpu_ray_tracing_pipeline;
+enable wgpu_ray_tracing_invocation_reorder;
+enable primitive_index;
+
+// Stages of every ray tracing pipeline. Hits are shaded in ray generation unless the
+// CLOSEST_HIT_SHADING or MISS_SHADER experiment variants move that work into these stages.
+var<incoming_ray_payload> incoming_payload: ShadingPayload;
+
+@miss
+@incoming_payload(incoming_payload)
+fn miss(@builtin(world_ray_direction) ray_direction: vec3<f32>) {
+    incoming_payload = shading_miss(incoming_payload, ray_direction);
+}
+
+@closest_hit
+@incoming_payload(incoming_payload)
+fn closest_hit(@builtin(instance_custom_data) instance_id: u32, @builtin(primitive_index) triangle_id: u32, @builtin(hit_barycentrics) barycentrics: vec2<f32>, @builtin(hit_kind) hit_kind: u32, @builtin(world_ray_direction) ray_direction: vec3<f32>, @builtin(ray_t_current_max) t: f32) {
+    incoming_payload = shading_closest_hit(incoming_payload, instance_id, triangle_id, barycentrics, hit_kind, ray_direction, t);
+}
+
+@any_hit
+@incoming_payload(incoming_payload)
+fn any_hit(@builtin(instance_custom_data) instance_id: u32, @builtin(primitive_index) triangle_id: u32, @builtin(hit_barycentrics) barycentrics: vec2<f32>) {
+    if !passes_alpha_test_at(instance_id, triangle_id, barycentrics) {
+        ignoreIntersection();
+    }
+}
 
 @group(1) @binding(0) var accumulation_texture: texture_storage_2d<rgba32float, read_write>;
 @group(1) @binding(1) var view_output: texture_storage_2d<rgba16float, write>;
 @group(1) @binding(2) var<uniform> view: View;
 
-@compute @workgroup_size(8, 8, 1)
-fn pathtrace(@builtin(global_invocation_id) global_id: vec3<u32>) {
+@ray_generation
+fn pathtrace(@builtin(ray_invocation_id) global_id: vec3<u32>) {
     if any(global_id.xy >= vec2u(view.viewport.zw)) {
         return;
     }
@@ -41,11 +70,12 @@ fn pathtrace(@builtin(global_invocation_id) global_id: vec3<u32>) {
     var throughput = vec3(1.0);
     var p_bounce = 0.0;
     loop {
-        let ray = trace_ray(ray_origin, ray_direction, ray_t_min, RAY_T_MAX, RAY_FLAG_NONE);
+        let shading_ray = trace_shading_ray(ray_origin, ray_direction, ray_t_min, RAY_T_MAX, RAY_FLAG_NONE, ray_cone, select(0u, 1u, p_bounce == 0.0), select(1u, 0u, p_bounce == 0.0));
+        let ray = shading_ray.ray;
         if ray.kind != RAY_QUERY_INTERSECTION_NONE {
             let wo = -ray_direction;
             ray_cone = ray_cone_propagate(ray_cone, ray.t);
-            let ray_hit = resolve_ray_hit_full(ray, wo, ray_cone.width);
+            let ray_hit = shading_ray.hit;
             let NdotV = max(dot(ray_hit.world_normal, wo), 0.0001);
             let F_ab = F_AB(ray_hit.material.perceptual_roughness, NdotV);
 
@@ -89,7 +119,7 @@ fn pathtrace(@builtin(global_invocation_id) global_id: vec3<u32>) {
             if rand_f(&rng) >= rr { break; }
             throughput /= rr;
         } else {
-            radiance += throughput * sample_environment_map_light(ray_direction);
+            radiance += throughput * shading_ray.miss_radiance;
             break;
         }
     }

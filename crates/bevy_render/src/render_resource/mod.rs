@@ -54,7 +54,9 @@ pub use wgpu::{
     MeshPipelineDescriptor as RawMeshPipelineDescriptor, MeshState as RawMeshState,
     MipmapFilterMode, MultisampleState, Operations, Origin3d, PipelineCompilationOptions,
     PipelineLayout, PipelineLayoutDescriptor, PollType, PolygonMode, PrimitiveState,
-    PrimitiveTopology, RenderPassColorAttachment, RenderPassDepthStencilAttachment,
+    PrimitiveTopology, RayTracingIntersectionDescriptor, RayTracingPass, RayTracingPassDescriptor,
+    RayTracingPipelineDescriptor as RawRayTracingPipelineDescriptor, RayTracingStage,
+    RenderPassColorAttachment, RenderPassDepthStencilAttachment,
     RenderPassDescriptor, RenderPipelineDescriptor as RawRenderPipelineDescriptor,
     Sampler as WgpuSampler, SamplerBindingType, SamplerDescriptor, ShaderModule,
     ShaderModuleDescriptor, ShaderSource, ShaderStages, StencilFaceState, StencilOperation,
@@ -81,9 +83,9 @@ pub use bevy_material::{
         IntoBindGroupLayoutEntryBuilderArray, IntoIndexedBindGroupLayoutEntryBuilderArray,
     },
     descriptor::{
-        BindGroupLayoutDescriptor, CachedComputePipelineId, CachedRenderPipelineId,
-        ComputePipelineDescriptor, FragmentState, PipelineDescriptor, RenderPipelineDescriptor,
-        VertexState,
+        BindGroupLayoutDescriptor, CachedComputePipelineId, CachedRayTracingPipelineId,
+        CachedRenderPipelineId, ComputePipelineDescriptor, FragmentState, PipelineDescriptor,
+        RayTracingHitGroup, RayTracingPipelineDescriptor, RenderPipelineDescriptor, VertexState,
     },
     specialize::SpecializedMeshPipelineError,
 };

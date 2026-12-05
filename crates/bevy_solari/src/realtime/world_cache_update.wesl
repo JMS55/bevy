@@ -1,9 +1,12 @@
+import package::scene::bindings::passes_alpha_test_at;
 import bevy_core_pipeline::tonemapping::tonemapping_luminance as luminance;
 import bevy_pbr::render::utils::{rand_f, rand_range_u, sample_cosine_hemisphere};
 import bevy_render::maths::PI;
 import package::realtime::light_candidates::{generate_directional_light_candidate, generate_local_light_candidate, light_candidate_split, LightCandidate};
 import package::scene::sampling::{calculate_resolved_light_contribution, trace_visibility, sample_environment_map_light};
-import package::scene::bindings::{trace_ray, resolve_ray_hit_full, RAY_T_MIN};
+import package::scene::bindings::RAY_T_MIN;
+import package::scene::shading_ray::{ShadingPayload, shading_closest_hit, shading_miss, trace_shading_ray, ShadingRay};
+import package::scene::ray_cone::RayCone;
 import package::realtime::world_cache_query::query_world_cache;
 import package::realtime::bindings::{
     view,
@@ -12,15 +15,58 @@ import package::realtime::bindings::{
 };
 
 enable wgpu_ray_query;
+enable wgpu_ray_tracing_pipeline;
+enable wgpu_ray_tracing_invocation_reorder;
+enable primitive_index;
+
+// Stages of every ray tracing pipeline. Hits are shaded in ray generation unless the
+// CLOSEST_HIT_SHADING or MISS_SHADER experiment variants move that work into these stages.
+var<incoming_ray_payload> incoming_payload: ShadingPayload;
+
+@miss
+@incoming_payload(incoming_payload)
+fn miss(@builtin(world_ray_direction) ray_direction: vec3<f32>) {
+    incoming_payload = shading_miss(incoming_payload, ray_direction);
+}
+
+@closest_hit
+@incoming_payload(incoming_payload)
+fn closest_hit(@builtin(instance_custom_data) instance_id: u32, @builtin(primitive_index) triangle_id: u32, @builtin(hit_barycentrics) barycentrics: vec2<f32>, @builtin(hit_kind) hit_kind: u32, @builtin(world_ray_direction) ray_direction: vec3<f32>, @builtin(ray_t_current_max) t: f32) {
+    incoming_payload = shading_closest_hit(incoming_payload, instance_id, triangle_id, barycentrics, hit_kind, ray_direction, t);
+}
+
+@any_hit
+@incoming_payload(incoming_payload)
+fn any_hit(@builtin(instance_custom_data) instance_id: u32, @builtin(primitive_index) triangle_id: u32, @builtin(hit_barycentrics) barycentrics: vec2<f32>) {
+    if !passes_alpha_test_at(instance_id, triangle_id, barycentrics) {
+        ignoreIntersection();
+    }
+}
 
 @if(WORLD_CACHE_FORCE_OPAQUE)
 const WORLD_CACHE_RAY_FLAG = RAY_FLAG_FORCE_OPAQUE;
 @if(!WORLD_CACHE_FORCE_OPAQUE)
 const WORLD_CACHE_RAY_FLAG = RAY_FLAG_NONE;
 
+fn trace_world_cache_ray(ray_origin: vec3<f32>, ray_direction: vec3<f32>, ray_t_max: f32) -> ShadingRay {
+    return trace_shading_ray(ray_origin, ray_direction, RAY_T_MIN, ray_t_max, WORLD_CACHE_RAY_FLAG, RayCone(0.0, 0.0), 0u, 0u);
+}
+
+@if(COMPUTE_ENTRY)
 @compute @workgroup_size(64, 1, 1)
-fn update_world_cache(@builtin(workgroup_id) workgroup_id: vec3<u32>, @builtin(global_invocation_id) thread_id: vec3<u32>) {
-    let active_cell_id = get_active_cell(thread_id.x);
+fn update_world_cache(@builtin(workgroup_id) workgroup_id: vec3<u32>, @builtin(global_invocation_id) global_id: vec3<u32>) {
+    update_world_cache_impl(global_id.x, workgroup_id);
+}
+
+// Launched as (64, ceil(update_count / 64), 1) rays, standing in for 64-wide workgroups.
+@if(!COMPUTE_ENTRY)
+@ray_generation
+fn update_world_cache(@builtin(ray_invocation_id) ray_id: vec3<u32>) {
+    update_world_cache_impl(ray_id.x + ray_id.y * 64u, vec3(ray_id.y, 0u, 0u));
+}
+
+fn update_world_cache_impl(active_cell_index: u32, workgroup_id: vec3<u32>) {
+    let active_cell_id = get_active_cell(active_cell_index);
     if active_cell_id == NO_ACTIVE_CELL { return; }
 
     let cell_index = world_cache.active_cell_indices[active_cell_id];
@@ -32,9 +78,10 @@ fn update_world_cache(@builtin(workgroup_id) workgroup_id: vec3<u32>, @builtin(g
 
     // Indirect light
     let ray_direction = sample_cosine_hemisphere(geometry_data.world_normal, &rng);
-    let ray = trace_ray(geometry_data.world_position + (geometry_data.world_normal * RAY_T_MIN), ray_direction, RAY_T_MIN, constants.world_cache_max_gi_ray_distance, WORLD_CACHE_RAY_FLAG);
+    let shading_ray = trace_world_cache_ray(geometry_data.world_position + (geometry_data.world_normal * RAY_T_MIN), ray_direction, constants.world_cache_max_gi_ray_distance);
+    let ray = shading_ray.ray;
     if ray.kind != RAY_QUERY_INTERSECTION_NONE {
-        let ray_hit = resolve_ray_hit_full(ray, -ray_direction, 0.0);
+        let ray_hit = shading_ray.hit;
         if ray.front_face || ray_hit.double_sided {
             let cell_life = atomicLoad(&world_cache.life[cell_index]);
             let radiance = query_world_cache(ray_hit.world_position, ray_hit.geometric_world_normal, view.world_position, cell_life, &rng);
@@ -44,7 +91,7 @@ fn update_world_cache(@builtin(workgroup_id) workgroup_id: vec3<u32>, @builtin(g
         // The ray is cut short at world_cache_max_gi_ray_distance to save on traversal costs.
         // A miss here may actually have been a surface further away if we kept tracing, and not actually have been a miss.
         // We could be leaking sky light due to this if world_cache_max_gi_ray_distance is too small.
-        new_radiance += PI * sample_environment_map_light(ray_direction);
+        new_radiance += PI * shading_ray.miss_radiance;
     }
 
     // Blend the new sample into the cell

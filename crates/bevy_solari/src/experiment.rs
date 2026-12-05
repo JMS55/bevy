@@ -1,0 +1,216 @@
+//! Runtime-switchable experiment variants for the ray tracing pipeline / shader execution
+//! reordering study.
+//!
+//! A variant is a comma-separated list of flags, e.g. `"anyhit,ch,reorder=hitmiss,bits=8"`. An
+//! empty string is the default configuration. It is read from the `SOLARI_VARIANT` environment
+//! variable at startup and can be changed at runtime by replacing the [`SolariExperiment`]
+//! resource: pipelines for each variant are queued on first use and cached, so switching back and
+//! forth inside one running app costs one pipeline compile per new variant.
+//!
+//! Flags:
+//! - `noser`: trace shading rays with plain ray queries, no hit objects or reordering.
+//! - `anyhit`: shading rays traverse with `hitObjectTraceRay` and alpha test in the any hit stage,
+//!   instead of a ray query loop recorded with `hitObjectRecordFromQuery`.
+//! - `ch`: resolve hit surfaces in the closest hit stage, run after reordering through
+//!   `hitObjectExecuteShader`, instead of in ray generation.
+//! - `miss`: sample the environment in the miss stage, also through `hitObjectExecuteShader`.
+//! - `hitgroups`: two hit groups, instances with alpha-masked (non-opaque) BLASes use the second,
+//!   which is the only one with an any hit stage. Otherwise every instance uses one hit group.
+//! - `compute_reuse`: ReSTIR temporal and spatial passes as compute pipelines (they trace only
+//!   visibility rays) instead of ray generation.
+//! - `compute_wc`: world cache update as a compute pipeline with ray queries.
+//! - `wc_alphatest`: alpha test world cache rays (overrides `SolariLighting::world_cache_force_opaque`).
+//! - `swizzle`: launch per-pixel ray generation as (64, 8x8 tile count), so consecutive launch ids
+//!   cover 8x8 tiles like compute workgroups, instead of (width, height).
+//! - `reorder=<mode>`: reorder hint. `material` (default), `hitmiss`, `hitobject` (no user hint),
+//!   `path` (material + path state bits), `resolved` (reorder after resolving the surface, by
+//!   roughness/metallic/emissive), `none` (never reorder).
+//! - `bits=<n>`: number of reorder hint bits (default 16).
+//! - `reorder_first`: only reorder the first bounce of a path.
+//!
+//! BLAS flags are fixed when BLASes are built, so `SOLARI_NO_DUPLICATE_ANY_HIT=1` (sets
+//! `NO_DUPLICATE_ANY_HIT_INVOCATION` on alpha-masked geometry) is a startup-only switch.
+
+use bevy_ecs::{
+    change_detection::DetectChanges,
+    resource::Resource,
+    system::{Commands, Res},
+};
+use bevy_render::Extract;
+use bevy_shader::ShaderDefVal;
+
+#[derive(Resource, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct SolariExperiment {
+    pub no_ser: bool,
+    pub any_hit: bool,
+    pub closest_hit_shading: bool,
+    pub miss_shader: bool,
+    pub hit_groups: bool,
+    pub compute_reuse: bool,
+    pub compute_world_cache: bool,
+    pub world_cache_alpha_test: bool,
+    pub tile_swizzle: bool,
+    pub reorder: ReorderMode,
+    pub reorder_bits: u32,
+    pub reorder_first_bounce_only: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ReorderMode {
+    Material,
+    HitMiss,
+    HitObject,
+    Path,
+    Resolved,
+    None,
+}
+
+impl Default for SolariExperiment {
+    fn default() -> Self {
+        Self {
+            no_ser: false,
+            any_hit: false,
+            closest_hit_shading: false,
+            miss_shader: false,
+            hit_groups: false,
+            compute_reuse: false,
+            compute_world_cache: false,
+            world_cache_alpha_test: false,
+            tile_swizzle: false,
+            reorder: ReorderMode::Material,
+            reorder_bits: 16,
+            reorder_first_bounce_only: false,
+        }
+    }
+}
+
+impl SolariExperiment {
+    /// Reads `SOLARI_VARIANT` (and the older `SOLARI_NO_SER=1`), falling back to the default.
+    pub fn from_env() -> Self {
+        let mut spec = std::env::var("SOLARI_VARIANT").unwrap_or_default();
+        if std::env::var("SOLARI_NO_SER").is_ok_and(|v| v == "1") {
+            spec.push_str(",noser");
+        }
+        Self::parse(&spec).unwrap_or_else(|error| {
+            tracing::error!("Invalid SOLARI_VARIANT {spec:?}: {error}");
+            Self::default()
+        })
+    }
+
+    /// Parses a comma-separated variant spec, see the module docs.
+    pub fn parse(spec: &str) -> Result<Self, String> {
+        let mut variant = Self::default();
+        for flag in spec.split([',', ' ', '\n', '\r']).map(str::trim) {
+            match flag {
+                "" | "default" | "base" => {}
+                "noser" => variant.no_ser = true,
+                "anyhit" => variant.any_hit = true,
+                "ch" => variant.closest_hit_shading = true,
+                "miss" => variant.miss_shader = true,
+                "hitgroups" => variant.hit_groups = true,
+                "compute_reuse" => variant.compute_reuse = true,
+                "compute_wc" => variant.compute_world_cache = true,
+                "wc_alphatest" => variant.world_cache_alpha_test = true,
+                "swizzle" => variant.tile_swizzle = true,
+                "reorder_first" => variant.reorder_first_bounce_only = true,
+                _ => {
+                    if let Some(mode) = flag.strip_prefix("reorder=") {
+                        variant.reorder = match mode {
+                            "material" => ReorderMode::Material,
+                            "hitmiss" => ReorderMode::HitMiss,
+                            "hitobject" => ReorderMode::HitObject,
+                            "path" => ReorderMode::Path,
+                            "resolved" => ReorderMode::Resolved,
+                            "none" => ReorderMode::None,
+                            _ => return Err(format!("unknown reorder mode {mode:?}")),
+                        };
+                    } else if let Some(bits) = flag.strip_prefix("bits=") {
+                        variant.reorder_bits = bits
+                            .parse()
+                            .ok()
+                            .filter(|bits| (3..=16).contains(bits))
+                            .ok_or_else(|| format!("bits must be 3..=16, got {bits:?}"))?;
+                    } else {
+                        return Err(format!("unknown flag {flag:?}"));
+                    }
+                }
+            }
+        }
+        if variant.no_ser && (variant.closest_hit_shading || variant.miss_shader || variant.any_hit) {
+            return Err("ch, miss and anyhit need hit objects, so they can't be combined with noser".into());
+        }
+        Ok(variant)
+    }
+
+    /// Whether the ray tracing pipelines need the `ShadingPayloadData` payload.
+    fn shading_payload(&self) -> bool {
+        self.closest_hit_shading || self.miss_shader
+    }
+
+    /// Shader defs for a pipeline of this variant. `compute` is true for compute pipelines, which
+    /// can't use hit objects.
+    pub fn shader_defs(&self, compute: bool) -> Vec<ShaderDefVal> {
+        let mut defs = vec![ShaderDefVal::UInt("REORDER_BITS".into(), self.reorder_bits)];
+        if compute {
+            defs.push("COMPUTE_ENTRY".into());
+            defs.push("NO_SER".into());
+            return defs;
+        }
+        let mut flag = |enabled: bool, name: &'static str| {
+            if enabled {
+                defs.push(name.into());
+            }
+        };
+        flag(self.no_ser, "NO_SER");
+        flag(self.any_hit, "ANY_HIT_ALPHA_TEST");
+        flag(self.closest_hit_shading, "CLOSEST_HIT_SHADING");
+        flag(self.miss_shader, "MISS_SHADER");
+        flag(self.shading_payload(), "SHADING_PAYLOAD");
+        flag(self.tile_swizzle, "TILE_SWIZZLE");
+        flag(self.reorder_first_bounce_only, "REORDER_FIRST_BOUNCE_ONLY");
+        match self.reorder {
+            ReorderMode::Material => {}
+            ReorderMode::HitMiss => flag(true, "REORDER_HIT_MISS"),
+            ReorderMode::HitObject => flag(true, "REORDER_HIT_OBJECT"),
+            ReorderMode::Path => flag(true, "REORDER_PATH"),
+            ReorderMode::Resolved => flag(true, "REORDER_RESOLVED"),
+            ReorderMode::None => flag(true, "REORDER_NONE"),
+        }
+        defs
+    }
+
+    /// Hit groups of every ray tracing pipeline, indexed by an instance's shader binding table
+    /// record offset ([`Self::instance_hit_group`]). There are always two, so a TLAS built for one
+    /// variant never indexes past the hit groups of another.
+    pub fn hit_groups(&self) -> Vec<bevy_render::render_resource::RayTracingHitGroup> {
+        let group = |any_hit: bool| bevy_render::render_resource::RayTracingHitGroup {
+            closest_hit_entry_point: "closest_hit".into(),
+            any_hit_entry_point: any_hit.then(|| "any_hit".into()),
+        };
+        if self.hit_groups {
+            vec![group(false), group(true)]
+        } else {
+            vec![group(true), group(true)]
+        }
+    }
+
+    /// The shader binding table record offset for an instance.
+    pub fn instance_hit_group(&self, non_opaque: bool) -> u32 {
+        u32::from(self.hit_groups && non_opaque)
+    }
+}
+
+/// Copies a changed [`SolariExperiment`] into the render world.
+pub fn extract_solari_experiment(
+    mut commands: Commands,
+    experiment: Extract<Res<SolariExperiment>>,
+) {
+    if experiment.is_changed() {
+        commands.insert_resource(experiment.clone());
+    }
+}
+
+/// Startup-only: set `NO_DUPLICATE_ANY_HIT_INVOCATION` on alpha-masked BLAS geometry.
+pub fn no_duplicate_any_hit() -> bool {
+    std::env::var("SOLARI_NO_DUPLICATE_ANY_HIT").is_ok_and(|v| v == "1")
+}

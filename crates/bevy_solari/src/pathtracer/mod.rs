@@ -25,7 +25,7 @@ use bevy_render::{
     RenderSystems,
 };
 use extract::extract_pathtracer;
-use node::{init_pathtracer_pipelines, pathtracer};
+use node::{init_pathtracer_pipelines, pathtracer, prepare_pathtracer_pipelines};
 use prepare::prepare_pathtracer_accumulation_texture;
 use tracing::warn;
 
@@ -61,7 +61,8 @@ impl Plugin for PathtracingPlugin {
             .add_systems(ExtractSchedule, extract_pathtracer)
             .add_systems(
                 Render,
-                prepare_pathtracer_accumulation_texture.in_set(RenderSystems::PrepareResources),
+                (prepare_pathtracer_accumulation_texture, prepare_pathtracer_pipelines)
+                    .in_set(RenderSystems::PrepareResources),
             )
             .add_systems(
                 Core3d,

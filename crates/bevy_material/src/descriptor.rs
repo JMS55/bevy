@@ -134,6 +134,40 @@ pub enum PipelineDescriptor {
     RenderPipelineDescriptor(Box<RenderPipelineDescriptor>),
     ComputePipelineDescriptor(Box<ComputePipelineDescriptor>),
     MeshPipelineDescriptor(Box<MeshPipelineDescriptor>),
+    RayTracingPipelineDescriptor(Box<RayTracingPipelineDescriptor>),
+}
+
+/// Describes a ray tracing pipeline whose stages all come from one shader.
+///
+/// Requires `wgpu::Features::EXPERIMENTAL_RAY_TRACING_PIPELINES`.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct RayTracingPipelineDescriptor {
+    pub label: Option<Cow<'static, str>>,
+    pub layout: Vec<BindGroupLayoutDescriptor>,
+    pub immediate_size: u32,
+    /// The shader holding every stage of the pipeline.
+    pub shader: Handle<Shader>,
+    pub shader_defs: Vec<ShaderDefVal>,
+    /// The `@ray_generation` entry point.
+    pub ray_generation_entry_point: Cow<'static, str>,
+    /// The `@miss` entry point.
+    pub miss_entry_point: Cow<'static, str>,
+    /// The triangle hit groups. An instance's shader binding table record offset indexes into
+    /// these.
+    pub hit_groups: Vec<RayTracingHitGroup>,
+    /// The maximum number of nested `traceRay` calls. The ray generation stage is at depth 0.
+    pub max_recursion_depth: u32,
+    /// Values for pipeline-overridable constants declared with `override` in the shader.
+    pub constants: Vec<(Cow<'static, str>, f64)>,
+}
+
+/// A triangle hit group of a [`RayTracingPipelineDescriptor`].
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct RayTracingHitGroup {
+    /// The `@closest_hit` entry point.
+    pub closest_hit_entry_point: Cow<'static, str>,
+    /// The optional `@any_hit` entry point.
+    pub any_hit_entry_point: Option<Cow<'static, str>>,
 }
 
 /// Describes a Task and Mesh pipeline.
@@ -194,6 +228,25 @@ pub struct CachedRenderPipelineId(CachedPipelineId);
 impl CachedRenderPipelineId {
     /// An invalid cached render pipeline index, often used to initialize a variable.
     pub const INVALID: Self = CachedRenderPipelineId(usize::MAX);
+
+    #[inline]
+    pub fn new(id: usize) -> Self {
+        Self(id)
+    }
+
+    #[inline]
+    pub fn id(&self) -> usize {
+        self.0
+    }
+}
+
+/// Index of a cached ray tracing pipeline in a `PipelineCache`.
+#[derive(Copy, Clone, Debug, Hash, Eq, PartialEq)]
+pub struct CachedRayTracingPipelineId(CachedPipelineId);
+
+impl CachedRayTracingPipelineId {
+    /// An invalid cached ray tracing pipeline index, often used to initialize a variable.
+    pub const INVALID: Self = CachedRayTracingPipelineId(usize::MAX);
 
     #[inline]
     pub fn new(id: usize) -> Self {

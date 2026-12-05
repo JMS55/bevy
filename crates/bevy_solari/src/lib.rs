@@ -8,6 +8,7 @@
 
 extern crate alloc;
 
+pub mod experiment;
 pub mod pathtracer;
 pub mod realtime;
 pub mod scene;
@@ -50,6 +51,9 @@ impl SolariPlugins {
     /// [`WgpuFeatures`] required for these plugins to function.
     pub fn required_wgpu_features() -> WgpuFeatures {
         WgpuFeatures::EXPERIMENTAL_RAY_QUERY
+            | WgpuFeatures::EXPERIMENTAL_RAY_TRACING_PIPELINES
+            | WgpuFeatures::EXPERIMENTAL_RAY_TRACING_PIPELINES_INDIRECT
+            | WgpuFeatures::EXPERIMENTAL_RAY_TRACING_INVOCATION_REORDER
             | WgpuFeatures::BUFFER_BINDING_ARRAY
             | WgpuFeatures::TEXTURE_BINDING_ARRAY
             | WgpuFeatures::SAMPLED_TEXTURE_AND_STORAGE_BUFFER_ARRAY_NON_UNIFORM_INDEXING

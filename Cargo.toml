@@ -6015,3 +6015,12 @@ name = "Clipboard"
 description = "Demonstrates reading and writing text and images with the system clipboard"
 category = "Usage"
 wasm = true
+
+[patch.crates-io]
+dlss_wgpu = { git = "https://github.com/JMS55/bevy_dlss_wgpu", branch = "wgpu-31" }
+# Solari ray tracing pipeline experiments (see examples/3d/solari_variants/README.md): naga 31.0.1
+# plus ignoreIntersection/acceptHitAndEndSearch, and wgsl-types 0.6.0 knowing the SER and any hit
+# builtins so wesl validation accepts them.
+wgsl-types = { path = "examples/3d/solari_variants/vendor/wgsl-types" }
+naga = { git = "https://github.com/JMS55/wgpu", branch = "naga-31-ignore-intersection" }
+naga-types = { git = "https://github.com/JMS55/wgpu", branch = "naga-31-ignore-intersection" }

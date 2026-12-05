@@ -19,7 +19,7 @@ per (scene, ReSTIR) config cycles through all of them.
    `ignoreIntersection()` / `acceptHitAndEndSearch()`. `wgsl-types` is vendored in
    `vendor/wgsl-types`. Both are set up in the root `Cargo.toml` `[patch.crates-io]`, so nothing to
    do.
-3. DLSS: `dlss_wgpu` 7 needs the DLSS 310.9.16 SDK. Set the `DLSS_SDK` env var to it and build with
+3. DLSS: `dlss_wgpu` 7 needs the DLSS 310.9.16 SDK (310.9.1 is for `dlss_wgpu` 6 / wgpu 30). Set the `DLSS_SDK` env var to it and build with
    the `dlss` features below. Without the SDK, drop `bevy/dlss zero_day/dlss` from the features:
    timings then aren't comparable to the 3080 numbers, but the variant-vs-variant comparisons still
    are. Say which one you used.
@@ -33,7 +33,7 @@ per (scene, ReSTIR) config cycles through all of them.
    CARGO_INCREMENTAL=0 cargo build --release -p bevy -p zero_day --example solari --bin zero_day \
      --features "bevy/bevy_solari bevy/https bevy/free_camera bevy/dlss zero_day/dlss bevy/embedded_watcher"
    ```
-   Some crates in this checkout need a recent toolchain; if stable fails, use `cargo +nightly`.
+   Needs rustc 1.100 or newer (stable 1.98 fails); e.g. `cargo +1.100` or `cargo +nightly`.
 6. Check that the GPU actually reorders: `vulkaninfo | grep -i reorder` should show
    `rayTracingInvocationReorderReorderingHint = REORDER` (the 3080 shows `NONE`).
 

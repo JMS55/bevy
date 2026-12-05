@@ -48,6 +48,8 @@
 //!   is warp-sized. Not with `swizzle`.
 //! - `probe`: measurement only. No SER, plus a `traceRay` where SER would reorder, so Nsight's ray
 //!   tracing live state view can report what is live there (see solari_variants/README.md).
+//! - `pack_noquant`: measurement only. `pack` without its f16/rgb9e5 copies: only the x1 reload and
+//!   the pre-trace throughput folding.
 //! - `terminate_stats`: measurement only. Counts, at every hit of the lighting pass, how the
 //!   `terminate` and `terminate_exact` hints compare with whether the path really ended there
 //!   (diagnostics `solari_lighting/terminate_stats_<i>`, see the README).
@@ -85,6 +87,7 @@ pub struct SolariExperiment {
     pub pack_more: bool,
     pub workgroup_8x4: bool,
     pub terminate_stats: bool,
+    pub pack_no_quant: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -123,6 +126,7 @@ impl Default for SolariExperiment {
             pack_more: false,
             workgroup_8x4: false,
             terminate_stats: false,
+            pack_no_quant: false,
         }
     }
 }
@@ -161,6 +165,11 @@ impl SolariExperiment {
                 "lean" => variant.lean_live_state = true,
                 "probe" => variant.live_state_probe = true,
                 "terminate_stats" => variant.terminate_stats = true,
+                "pack_noquant" => {
+                    variant.pack_no_quant = true;
+                    variant.pack_live_state = true;
+                    variant.lean_live_state = true;
+                }
                 "pack" => {
                     variant.pack_live_state = true;
                     variant.lean_live_state = true;
@@ -200,6 +209,9 @@ impl SolariExperiment {
         if (variant.no_ser || variant.live_state_probe) && (variant.closest_hit_shading || variant.miss_shader || variant.any_hit) {
             return Err("ch, miss and anyhit need hit objects, so they can't be combined with noser".into());
         }
+        if variant.pack_no_quant && variant.pack_more {
+            return Err("pack_noquant can't be combined with pack2".into());
+        }
         if variant.workgroup_8x4 && variant.tile_swizzle {
             return Err("wg8x4 can't be combined with swizzle".into());
         }
@@ -226,6 +238,9 @@ impl SolariExperiment {
         }
         if self.terminate_stats {
             defs.push("TERMINATE_STATS".into());
+        }
+        if self.pack_no_quant {
+            defs.push("PACK_NO_QUANT".into());
         }
         if compute {
             defs.push("COMPUTE_ENTRY".into());

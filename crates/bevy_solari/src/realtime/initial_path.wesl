@@ -152,9 +152,10 @@ fn generate_initial_path(world_position: vec3<f32>, world_normal: vec3<f32>, mat
             psr.throughput *= psr_reflectance;
         }
 
-        @if(PACK_LIVE_STATE)
+        // PACK_NO_QUANT (measurement): pack's reload and folding without the quantized copies
+        @if(PACK_LIVE_STATE && !PACK_NO_QUANT)
         var packed_path = pack_path_state(path);
-        @if(PACK_LIVE_STATE && DLSS_RR_GUIDE_BUFFERS)
+        @if(PACK_LIVE_STATE && DLSS_RR_GUIDE_BUFFERS && !PACK_NO_QUANT)
         let packed_psr = pack_psr_state(psr);
         // PACK_MORE: the loop's scalars too. The BRDF pdf rides in the throughput's spare f16 and the PSR
         // reflection length in the PSR throughput's; the ray cone, NEE scale, bounce and every flag in
@@ -173,9 +174,9 @@ fn generate_initial_path(world_position: vec3<f32>, world_normal: vec3<f32>, mat
         let shading_ray = trace_shading_ray(path.ray_origin, next_bounce.wi, RAY_T_MIN, RAY_T_MAX, RAY_FLAG_NONE, ray_cone, path_bits, bounce);
         let ray = shading_ray.ray;
 
-        @if(PACK_LIVE_STATE)
+        @if(PACK_LIVE_STATE && !PACK_NO_QUANT)
         unpack_path_state(&path, packed_path);
-        @if(PACK_LIVE_STATE && DLSS_RR_GUIDE_BUFFERS)
+        @if(PACK_LIVE_STATE && DLSS_RR_GUIDE_BUFFERS && !PACK_NO_QUANT)
         unpack_psr_state(&psr, packed_psr);
         @if(PACK_MORE) {
             let loop_state = unpack_loop_state(packed_loop);

@@ -19,7 +19,7 @@ per (scene, ReSTIR) config cycles through all of them.
    `ignoreIntersection()` / `acceptHitAndEndSearch()`. `wgsl-types` is vendored in
    `vendor/wgsl-types`. Both are set up in the root `Cargo.toml` `[patch.crates-io]`, so nothing to
    do.
-3. DLSS: set `DLSS_SDK` to a DLSS 310.9.x SDK (310.9.16 on the 3080, 310.9.1 also works with `dlss_wgpu` 7). Set the `DLSS_SDK` env var to it and build with
+3. DLSS: set `DLSS_SDK` to a DLSS 310.9.x SDK (310.9.16 on the 3080, 310.9.1 also works with `dlss_wgpu` 7) and build with
    the `dlss` features below. Without the SDK, drop `bevy/dlss zero_day/dlss` from the features:
    timings then aren't comparable to the 3080 numbers, but the variant-vs-variant comparisons still
    are. Say which one you used.

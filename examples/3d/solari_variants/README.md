@@ -112,6 +112,8 @@ generation.
 | `reorder=material_terminate` | material id, then the terminate bit as the lowest bit (RTXPT sorts by per-material shader id, then that bit) |
 | `reorder_hits` | misses skip `reorderThread`, as in RTXPT (it shades misses inline, unsorted) |
 | `lean` | shrink the state live across `reorderThread`: hoist hit-independent work (PSR reflectance, emissive NEE probability, bounce-0 x1 BRDF) above the trace and read the intersection back from the hit object after reordering. Lossless |
+| `pack` | `lean` plus: keep the primary surface out of the live state (rare PSR branches reload it from the G-buffer), fold this bounce's BRDF/PSR throughput into the path before the trace, and pack what crosses the reorder (f16 throughputs, rgb9e5 radiance, octahedral ray direction, snorm16 PSR rotor). Static estimate, ReSTIR off: 312 B (default) / 229 B (lean) / 93 B (pack) live across `reorderThread`. Lossy only in rounding. Targets the non-ReSTIR path |
+| `wg8x4` | 8x4 instead of 8x8 pixel "workgroups" for picking the presampled light tile, so one is warp-sized. Not with `swizzle` |
 
 Restrictions: `noser` can't be combined with `anyhit`, `ch` or `miss`. The parser rejects those
 combinations, and a rejected spec is logged as `perf: bad variant`.

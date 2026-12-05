@@ -12,7 +12,13 @@ import package::realtime::world_cache_query::{get_cell_size, query_world_cache, 
 import package::scene::ray_cone::{RayCone, ray_cone_apply_curvature, ray_cone_apply_roughness, ray_cone_from_camera, ray_cone_propagate};
 
 @if(DLSS_RR_GUIDE_BUFFERS)
-import package::realtime::resolve_dlss_rr_textures::{is_delta_mirror, primary_surface_glossy, psr_bounce_reflectance, psr_chain_mirror, psr_environment_miss, psr_init, replace_primary_surface};
+import package::realtime::resolve_dlss_rr_textures::{is_delta_mirror, primary_surface_glossy, psr_bounce_reflectance, psr_chain_mirror, psr_environment_miss, psr_init, replace_primary_surface, PsrState};
+@if(PACK_LIVE_STATE)
+import package::realtime::bindings::{depth_buffer, gbuffer};
+@if(PACK_LIVE_STATE)
+import package::realtime::gbuffer_utils::{gpixel_resolve, ResolvedGPixel};
+@if(PACK_LIVE_STATE)
+import bevy_pbr::render::rgb9e5::{rgb9e5_to_vec3_, vec3_to_rgb9e5_};
 
 enable wgpu_ray_query;
 
@@ -93,6 +99,9 @@ fn generate_initial_path(world_position: vec3<f32>, world_normal: vec3<f32>, mat
 
     @if(DLSS_RR_GUIDE_BUFFERS)
     var psr = psr_init(world_normal, material);
+    // PACK_LIVE_STATE: the only x1 fact the loop needs after a trace, everything else is reloaded
+    @if(PACK_LIVE_STATE && DLSS_RR_GUIDE_BUFFERS)
+    let primary_glossy = primary_surface_glossy(material);
 
     for (var bounce = 0u; bounce < constants.max_bounces; bounce++) {
         let NdotV = max(dot(path.normal, path.wo), 0.0001);
@@ -103,7 +112,7 @@ fn generate_initial_path(world_position: vec3<f32>, world_normal: vec3<f32>, mat
         generate_nee_candidate(&path, F_ab, di_samples, workgroup_id, bounce, rng);
 
         // Sample the BRDF and trace the next ray
-        let next_bounce = evaluate_and_sample_brdf(path.wo, path.normal, path.material, F_ab, rng);
+        var next_bounce = evaluate_and_sample_brdf(path.wo, path.normal, path.material, F_ab, rng);
         if next_bounce.pdf == 0.0 { break; }
         let ray_cone = ray_cone_apply_roughness(path.ray_cone, path.material.roughness, next_bounce.diffuse_selected, bounce == 0u);
         // Bit 2: terminate_into_cache will likely end the path at this hit (wide lobe or last bounce)
@@ -117,7 +126,8 @@ fn generate_initial_path(world_position: vec3<f32>, world_normal: vec3<f32>, mat
         let p_nee = nee_probability(path.material);
         @if(LEAN_LIVE_STATE && RESTIR)
         if bounce == 0u {
-            path.x1_brdf = evaluate_brdf(wo, next_bounce.wi, world_normal, material, primary_F_ab);
+            // At bounce 0 the path vertex is x1, so path.* and F_ab equal the x1 values
+            path.x1_brdf = evaluate_brdf(path.wo, next_bounce.wi, path.normal, path.material, F_ab);
         }
         @if(LEAN_LIVE_STATE && DLSS_RR_GUIDE_BUFFERS)
         var psr_reflectance = vec3(0.0);
@@ -126,13 +136,47 @@ fn generate_initial_path(world_position: vec3<f32>, world_normal: vec3<f32>, mat
             psr_reflectance = psr_bounce_reflectance(path.wo, next_bounce.wi, path.normal, path.material, F_ab, isinf(next_bounce.pdf));
         }
 
+        // PACK_LIVE_STATE: pack what crosses the trace and unpack right after, so only the packed copy
+        // is live across it
+        // PACK_LIVE_STATE: fold this bounce's throughputs in before the trace (without ReSTIR nothing
+        // after it needs them apart), so they don't cross it
+        @if(PACK_LIVE_STATE && !RESTIR)
+        path.throughput_past_first_hit *= next_bounce.throughput;
+        @if(PACK_LIVE_STATE && DLSS_RR_GUIDE_BUFFERS)
+        if !psr.finished && !next_bounce.diffuse_selected {
+            psr.throughput *= psr_reflectance;
+        }
+
+        @if(PACK_LIVE_STATE)
+        let packed_path = pack_path_state(path);
+        @if(PACK_LIVE_STATE && DLSS_RR_GUIDE_BUFFERS)
+        let packed_psr = pack_psr_state(psr);
+
         let shading_ray = trace_shading_ray(path.ray_origin, next_bounce.wi, RAY_T_MIN, RAY_T_MAX, RAY_FLAG_NONE, ray_cone, path_bits, bounce);
         let ray = shading_ray.ray;
+
+        @if(PACK_LIVE_STATE)
+        unpack_path_state(&path, packed_path);
+        @if(PACK_LIVE_STATE && DLSS_RR_GUIDE_BUFFERS)
+        unpack_psr_state(&psr, packed_psr);
+        @if(PACK_LIVE_STATE) {
+            next_bounce.wi = shading_ray.direction;
+        }
+        @if(PACK_LIVE_STATE && !RESTIR) {
+            next_bounce.throughput = vec3(1.0);
+        }
+        @if(PACK_LIVE_STATE && DLSS_RR_GUIDE_BUFFERS) {
+            psr_reflectance = vec3(1.0);
+        }
 
         if ray.kind == RAY_QUERY_INTERSECTION_NONE {
             @if(DLSS_RR_GUIDE_BUFFERS)
             if !psr.finished && !next_bounce.diffuse_selected {
-                psr_environment_miss(pixel_id, wo);
+                @if(PACK_LIVE_STATE) {
+                    psr_environment_miss(pixel_id, normalize(view.world_position - reload_x1(pixel_id).world_position));
+                } @else {
+                    psr_environment_miss(pixel_id, wo);
+                }
             }
 
             let environment_map_light_radiance = shading_ray.miss_radiance;
@@ -162,12 +206,24 @@ fn generate_initial_path(world_position: vec3<f32>, world_normal: vec3<f32>, mat
                 }
                 psr.reflection_length += ray.t;
 
-                if !primary_surface_glossy(material) && is_delta_mirror(ray_hit.material) {
+                @if(PACK_LIVE_STATE)
+                let x1_glossy = primary_glossy;
+                @if(!PACK_LIVE_STATE)
+                let x1_glossy = primary_surface_glossy(material);
+                if !x1_glossy && is_delta_mirror(ray_hit.material) {
                     // Still in the mirror chain, fold this mirror's reflection into the chain.
                     psr = psr_chain_mirror(psr, ray_hit.world_normal);
                 } else {
                     psr.finished = true;
-                    replace_primary_surface(pixel_id, psr, ray_hit, material, world_position, world_normal, wo, primary_F_ab);
+                    @if(PACK_LIVE_STATE) {
+                        // Reload x1 from the G-buffer (same inputs, same values) instead of keeping it live
+                        let x1 = reload_x1(pixel_id);
+                        let x1_wo = normalize(view.world_position - x1.world_position);
+                        let x1_F_ab = F_AB(x1.material.perceptual_roughness, max(dot(x1.world_normal, x1_wo), 0.0001));
+                        replace_primary_surface(pixel_id, psr, ray_hit, x1.material, x1.world_position, x1.world_normal, x1_wo, x1_F_ab);
+                    } @else {
+                        replace_primary_surface(pixel_id, psr, ray_hit, material, world_position, world_normal, wo, primary_F_ab);
+                    }
                 }
             }
         }
@@ -568,4 +624,70 @@ fn reconnection_reusable(ray_t: f32, p_brdf: f32, wi: vec3<f32>, diffuse_selecte
 @if(RESTIR)
 fn x1_lobe_reusable(p_brdf: f32, diffuse_selected: bool, x1_perceptual_roughness: f32) -> bool {
     return !isinf(p_brdf) && (diffuse_selected || x1_perceptual_roughness >= RECONNECTION_ROUGHNESS_MIN);
+}
+
+/// PACK_LIVE_STATE: the primary surface, recomputed from the G-buffer exactly as the caller resolved it.
+@if(PACK_LIVE_STATE)
+fn reload_x1(pixel_id: vec2<u32>) -> ResolvedGPixel {
+    let depth = textureLoad(depth_buffer, pixel_id, 0);
+    return gpixel_resolve(textureLoad(gbuffer, pixel_id, 0), depth, pixel_id, view.main_pass_viewport.zw, view.world_from_clip, view.world_position);
+}
+
+/// PACK_LIVE_STATE: path state packed across a trace. Throughputs as f16, radiance as rgb9e5 after
+/// exposure (so it stays well inside rgb9e5's range).
+@if(PACK_LIVE_STATE)
+struct PackedPathState {
+    throughput: vec2<u32>,
+    radiance: u32,
+    @if(RESTIR) x1_brdf: vec2<u32>,
+    @if(RESTIR) reservoir_radiance: u32,
+}
+
+@if(PACK_LIVE_STATE)
+fn pack_f16x3(v: vec3<f32>) -> vec2<u32> {
+    return vec2(pack2x16float(v.xy), pack2x16float(vec2(v.z, 0.0)));
+}
+
+@if(PACK_LIVE_STATE)
+fn unpack_f16x3(v: vec2<u32>) -> vec3<f32> {
+    return vec3(unpack2x16float(v.x), unpack2x16float(v.y).x);
+}
+
+@if(PACK_LIVE_STATE)
+fn pack_path_state(path: PathState) -> PackedPathState {
+    var p: PackedPathState;
+    p.throughput = pack_f16x3(path.throughput_past_first_hit);
+    p.radiance = vec3_to_rgb9e5_(path.radiance * view.exposure);
+    @if(RESTIR) {
+        p.x1_brdf = pack_f16x3(path.x1_brdf);
+        p.reservoir_radiance = vec3_to_rgb9e5_(path.reservoir.radiance * view.exposure);
+    }
+    return p;
+}
+
+@if(PACK_LIVE_STATE)
+fn unpack_path_state(path: ptr<function, PathState>, p: PackedPathState) {
+    (*path).throughput_past_first_hit = unpack_f16x3(p.throughput);
+    (*path).radiance = rgb9e5_to_vec3_(p.radiance) / view.exposure;
+    @if(RESTIR) {
+        (*path).x1_brdf = unpack_f16x3(p.x1_brdf);
+        (*path).reservoir.radiance = rgb9e5_to_vec3_(p.reservoir_radiance) / view.exposure;
+    }
+}
+
+@if(PACK_LIVE_STATE && DLSS_RR_GUIDE_BUFFERS)
+struct PackedPsrState {
+    throughput: vec2<u32>,
+    mirror_rotor: vec2<u32>,
+}
+
+@if(PACK_LIVE_STATE && DLSS_RR_GUIDE_BUFFERS)
+fn pack_psr_state(psr: PsrState) -> PackedPsrState {
+    return PackedPsrState(pack_f16x3(psr.throughput), vec2(pack2x16snorm(psr.mirror_rotor.xy), pack2x16snorm(psr.mirror_rotor.zw)));
+}
+
+@if(PACK_LIVE_STATE && DLSS_RR_GUIDE_BUFFERS)
+fn unpack_psr_state(psr: ptr<function, PsrState>, p: PackedPsrState) {
+    (*psr).throughput = unpack_f16x3(p.throughput);
+    (*psr).mirror_rotor = vec4(unpack2x16snorm(p.mirror_rotor.x), unpack2x16snorm(p.mirror_rotor.y));
 }

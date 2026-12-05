@@ -15,11 +15,17 @@
 //! - `REORDER_FIRST_BOUNCE_ONLY`: only reorder when `bounce == 0`.
 //! - `REORDER_HITS_ONLY`: misses skip `reorderThread` (RTXPT shades misses inline, unsorted).
 //! - `LEAN_LIVE_STATE`: read the intersection back from the hit object after reordering.
+//! - `PACK_LIVE_STATE`: carry the ray direction across the reorder octahedral-packed into a u32 and
+//!   return the unpacked copy (`ShadingRay::direction`) for the caller to use, and zero `result` per
+//!   call so the previous call's hit isn't carried around the caller's bounce loop.
+//! - `LIVE_STATE_PROBE`: measurement only, `NO_SER` plus a `traceRay` where SER would reorder.
 //! - `COMPUTE_ENTRY`: the pipeline is a compute pipeline; implies `NO_SER`.
 
 import package::scene::bindings::{tlas, material_ids, trace_ray, passes_alpha_test, resolve_ray_hit_full, resolve_ray_hit_full_at, ResolvedRayHitFull, RAY_NO_CULL};
 import package::scene::sampling::sample_environment_map_light;
 import package::scene::ray_cone::{RayCone, ray_cone_propagate};
+@if(PACK_LIVE_STATE)
+import bevy_render::utils::{octahedral_decode, octahedral_encode};
 
 enable wgpu_ray_query;
 enable wgpu_ray_tracing_pipeline;
@@ -50,6 +56,8 @@ struct ShadingRay {
     ray: RayIntersection,
     hit: ResolvedRayHitFull,
     miss_radiance: vec3<f32>,
+    /// PACK_LIVE_STATE: the ray direction, unpacked after the reorder (lossy, ~1e-4 rad)
+    @if(PACK_LIVE_STATE) direction: vec3<f32>,
 }
 
 const HIT_KIND_FRONT_FACING_TRIANGLE = 0xFEu;
@@ -111,9 +119,18 @@ fn resolved_reorder_hint(result: ShadingRay) -> u32 {
 /// the ray origin. `path_bits` and `bounce` feed the reordering variants.
 fn trace_shading_ray(ray_origin: vec3<f32>, ray_direction: vec3<f32>, ray_t_min: f32, ray_t_max: f32, ray_flag: u32, ray_cone: RayCone, path_bits: u32, bounce: u32) -> ShadingRay {
     var result: ShadingRay;
+    @if(PACK_LIVE_STATE) {
+        result = ShadingRay();
+        result.direction = ray_direction;
+    }
 
-    @if(NO_SER) {
+    @if(NO_SER || LIVE_STATE_PROBE) {
         result.ray = trace_ray(ray_origin, ray_direction, ray_t_min, ray_t_max, ray_flag);
+        // Measurement only: a pipeline trace where SER would reorder, so Nsight's RT live state view
+        // (which needs GLSL debug info, and spirv-cross can't translate hit objects) lists what is live
+        // at that point. The miss/closest hit stages leave the payload alone.
+        @if(LIVE_STATE_PROBE)
+        traceRay(tlas, RayDesc(ray_flag, RAY_NO_CULL, ray_t_min, ray_t_max, ray_origin, ray_direction), &shading_payload);
         if result.ray.kind != RAY_QUERY_INTERSECTION_NONE {
             result.hit = resolve_ray_hit_full(result.ray, -ray_direction, ray_cone_propagate(ray_cone, result.ray.t).width);
         } else {
@@ -143,6 +160,11 @@ fn trace_shading_ray(ray_origin: vec3<f32>, ray_direction: vec3<f32>, ray_t_min:
         }
         result.ray = hitObjectGetIntersection(&hit);
 
+        // PACK_LIVE_STATE: only the packed direction crosses the reorder
+        var direction = ray_direction;
+        @if(PACK_LIVE_STATE)
+        let packed_direction = pack2x16unorm(octahedral_encode(ray_direction));
+
         var reorder = true;
         @if(REORDER_FIRST_BOUNCE_ONLY) {
             reorder = bounce == 0u;
@@ -171,6 +193,11 @@ fn trace_shading_ray(ray_origin: vec3<f32>, ray_direction: vec3<f32>, ray_t_min:
         @if(LEAN_LIVE_STATE)
         result.ray = hitObjectGetIntersection(&hit);
 
+        @if(PACK_LIVE_STATE) {
+            direction = octahedral_decode(unpack2x16unorm(packed_direction));
+            result.direction = direction;
+        }
+
         @if(SHADING_PAYLOAD) {
             @if(CLOSEST_HIT_SHADING) {
                 shading_payload.ray_cone = ray_cone;
@@ -182,13 +209,13 @@ fn trace_shading_ray(ray_origin: vec3<f32>, ray_direction: vec3<f32>, ray_t_min:
             @if(CLOSEST_HIT_SHADING) {
                 result.hit = shading_payload.hit;
             } @else {
-                result.hit = resolve_ray_hit_full(result.ray, -ray_direction, ray_cone_propagate(ray_cone, result.ray.t).width);
+                result.hit = resolve_ray_hit_full(result.ray, -direction, ray_cone_propagate(ray_cone, result.ray.t).width);
             }
         } else {
             @if(MISS_SHADER) {
                 result.miss_radiance = shading_payload.miss_radiance;
             } @else {
-                result.miss_radiance = sample_environment_map_light(ray_direction);
+                result.miss_radiance = sample_environment_map_light(direction);
             }
         }
 

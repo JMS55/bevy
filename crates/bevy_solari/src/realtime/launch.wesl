@@ -5,7 +5,8 @@ struct LaunchIds {
     workgroup_id: vec3<u32>,
 }
 
-/// Maps a per-pixel ray generation launch to pixel and "workgroup" (8x8 tile) ids.
+/// Maps a per-pixel ray generation launch to pixel and "workgroup" (8x8 tile, 8x4 with
+/// `WORKGROUP_8X4`) ids. The workgroup picks the light tile NEE samples from.
 ///
 /// With `TILE_SWIZZLE` the launch is (64, tile count): each run of 64 consecutive launch ids covers
 /// one 8x8 pixel tile, as a compute workgroup would. Otherwise the launch is (width, height).
@@ -18,7 +19,11 @@ fn launch_ids(ray_id: vec3<u32>) -> LaunchIds {
         ids.workgroup_id = vec3(tile, 0u);
     } @else {
         ids.global_id = ray_id;
-        ids.workgroup_id = ray_id / vec3(8u, 8u, 1u);
+        @if(WORKGROUP_8X4) {
+            ids.workgroup_id = ray_id / vec3(8u, 4u, 1u);
+        } @else {
+            ids.workgroup_id = ray_id / vec3(8u, 8u, 1u);
+        }
     }
     return ids;
 }

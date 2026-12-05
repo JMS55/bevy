@@ -5,6 +5,8 @@ import package::realtime::gbuffer_utils::gpixel_resolve;
 import package::realtime::initial_path::generate_initial_path;
 import package::realtime::bindings::{constants, depth_buffer, gbuffer, view, view_output};
 import package::realtime::world_cache_query::{query_world_cache, WORLD_CACHE_CELL_LIFETIME};
+@if(PACK_LIVE_STATE)
+import bevy_pbr::render::rgb9e5::rgb9e5_to_vec3_;
 
 enable wgpu_ray_query;
 enable wgpu_ray_tracing_pipeline;
@@ -53,7 +55,13 @@ fn initial_and_shade(@builtin(ray_invocation_id) ray_id: vec3<u32>) {
     let path = generate_initial_path(surface.world_position, surface.world_normal, surface.material, workgroup_id.xy, global_id.xy, &rng);
 
     var pixel_color = path.radiance;
-    pixel_color += surface.material.emissive;
+    // PACK_LIVE_STATE: reread x1's emissive (rgb9e5 in the G-buffer, so exact) instead of keeping it
+    // live across every trace
+    @if(PACK_LIVE_STATE) {
+        pixel_color += rgb9e5_to_vec3_(textureLoad(gbuffer, global_id.xy, 0).g);
+    } @else {
+        pixel_color += surface.material.emissive;
+    }
     pixel_color *= view.exposure;
     textureStore(view_output, global_id.xy, vec4(pixel_color, 1.0));
 

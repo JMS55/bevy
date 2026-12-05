@@ -31,6 +31,14 @@
 //! - `reorder_hits`: only hits reorder; misses skip `reorderThread` (as in RTXPT).
 //! - `lean`: shrink the state live across `reorderThread`: hoist hit-independent work above the trace
 //!   and read the intersection back from the hit object after reordering.
+//! - `pack`: `lean`, plus keep the primary surface (x1) out of the state live across the trace
+//!   (bounce-0 reuse tests computed before it, rare PSR branches reload the G-buffer), and pack the
+//!   path state across it: f16 throughputs, rgb9e5 radiance, octahedral normals, snorm16 PSR rotor.
+//!   Lossy, but only in rounding.
+//! - `wg8x4`: 8x4 pixel "workgroups" (the light tile is picked per workgroup) instead of 8x8, so one
+//!   is warp-sized. Not with `swizzle`.
+//! - `probe`: measurement only. No SER, plus a `traceRay` where SER would reorder, so Nsight's ray
+//!   tracing live state view can report what is live there (see solari_variants/README.md).
 //!
 //! BLAS flags are fixed when BLASes are built, so `SOLARI_NO_DUPLICATE_ANY_HIT=1` (sets
 //! `NO_DUPLICATE_ANY_HIT_INVOCATION` on alpha-masked geometry) is a startup-only switch.
@@ -59,6 +67,9 @@ pub struct SolariExperiment {
     pub reorder_first_bounce_only: bool,
     pub reorder_hits_only: bool,
     pub lean_live_state: bool,
+    pub live_state_probe: bool,
+    pub pack_live_state: bool,
+    pub workgroup_8x4: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -90,6 +101,9 @@ impl Default for SolariExperiment {
             reorder_first_bounce_only: false,
             reorder_hits_only: false,
             lean_live_state: false,
+            live_state_probe: false,
+            pack_live_state: false,
+            workgroup_8x4: false,
         }
     }
 }
@@ -125,6 +139,12 @@ impl SolariExperiment {
                 "reorder_first" => variant.reorder_first_bounce_only = true,
                 "reorder_hits" => variant.reorder_hits_only = true,
                 "lean" => variant.lean_live_state = true,
+                "probe" => variant.live_state_probe = true,
+                "pack" => {
+                    variant.pack_live_state = true;
+                    variant.lean_live_state = true;
+                }
+                "wg8x4" => variant.workgroup_8x4 = true,
                 _ => {
                     if let Some(mode) = flag.strip_prefix("reorder=") {
                         variant.reorder = match mode {
@@ -150,8 +170,11 @@ impl SolariExperiment {
                 }
             }
         }
-        if variant.no_ser && (variant.closest_hit_shading || variant.miss_shader || variant.any_hit) {
+        if (variant.no_ser || variant.live_state_probe) && (variant.closest_hit_shading || variant.miss_shader || variant.any_hit) {
             return Err("ch, miss and anyhit need hit objects, so they can't be combined with noser".into());
+        }
+        if variant.workgroup_8x4 && variant.tile_swizzle {
+            return Err("wg8x4 can't be combined with swizzle".into());
         }
         Ok(variant)
     }
@@ -168,6 +191,9 @@ impl SolariExperiment {
         if self.lean_live_state {
             defs.push("LEAN_LIVE_STATE".into());
         }
+        if self.pack_live_state {
+            defs.push("PACK_LIVE_STATE".into());
+        }
         if compute {
             defs.push("COMPUTE_ENTRY".into());
             defs.push("NO_SER".into());
@@ -179,11 +205,13 @@ impl SolariExperiment {
             }
         };
         flag(self.no_ser, "NO_SER");
+        flag(self.live_state_probe, "LIVE_STATE_PROBE");
         flag(self.any_hit, "ANY_HIT_ALPHA_TEST");
         flag(self.closest_hit_shading, "CLOSEST_HIT_SHADING");
         flag(self.miss_shader, "MISS_SHADER");
         flag(self.shading_payload(), "SHADING_PAYLOAD");
         flag(self.tile_swizzle, "TILE_SWIZZLE");
+        flag(self.workgroup_8x4, "WORKGROUP_8X4");
         flag(self.reorder_first_bounce_only, "REORDER_FIRST_BOUNCE_ONLY");
         flag(self.reorder_hits_only, "REORDER_HITS_ONLY");
         match self.reorder {

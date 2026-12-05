@@ -106,7 +106,9 @@ fn generate_initial_path(world_position: vec3<f32>, world_normal: vec3<f32>, mat
         let next_bounce = evaluate_and_sample_brdf(path.wo, path.normal, path.material, F_ab, rng);
         if next_bounce.pdf == 0.0 { break; }
         let ray_cone = ray_cone_apply_roughness(path.ray_cone, path.material.roughness, next_bounce.diffuse_selected, bounce == 0u);
-        let path_bits = select(0u, 1u, bounce == 0u) | select(0u, 2u, next_bounce.diffuse_selected);
+        // Bit 2: terminate_into_cache will likely end the path at this hit (wide lobe or last bounce)
+        let likely_terminates = 1.0 / next_bounce.pdf >= CACHE_TERMINATION_MIN_SOLID_ANGLE || bounce == constants.max_bounces - 1u;
+        let path_bits = select(0u, 1u, bounce == 0u) | select(0u, 2u, next_bounce.diffuse_selected) | select(0u, 4u, likely_terminates);
         let shading_ray = trace_shading_ray(path.ray_origin, next_bounce.wi, RAY_T_MIN, RAY_T_MAX, RAY_FLAG_NONE, ray_cone, path_bits, bounce);
         let ray = shading_ray.ray;
 

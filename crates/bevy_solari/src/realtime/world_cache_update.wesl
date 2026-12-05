@@ -49,7 +49,7 @@ const WORLD_CACHE_RAY_FLAG = RAY_FLAG_FORCE_OPAQUE;
 const WORLD_CACHE_RAY_FLAG = RAY_FLAG_NONE;
 
 fn trace_world_cache_ray(ray_origin: vec3<f32>, ray_direction: vec3<f32>, ray_t_max: f32) -> ShadingRay {
-    return trace_shading_ray(ray_origin, ray_direction, RAY_T_MIN, ray_t_max, WORLD_CACHE_RAY_FLAG, RayCone(0.0, 0.0), 0u, 0u);
+    return trace_shading_ray(ray_origin, ray_direction, RAY_T_MIN, ray_t_max, WORLD_CACHE_RAY_FLAG, RayCone(0.0, 0.0), 4u, 0u);
 }
 
 @if(COMPUTE_ENTRY)

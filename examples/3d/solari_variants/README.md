@@ -108,6 +108,9 @@ generation.
 | `reorder=resolved` | reorder *after* resolving the surface, by roughness bucket / metallic / emissive |
 | `bits=N` | number of hint bits (3–16, default 16) |
 | `reorder_first` | only reorder on a path's first bounce |
+| `reorder=terminate` | RTXPT's hint: 1 bit, "the path likely terminates at this hit" (wide BRDF lobe or last bounce) |
+| `reorder=material_terminate` | material id, then the terminate bit as the lowest bit (RTXPT sorts by per-material shader id, then that bit) |
+| `reorder_hits` | misses skip `reorderThread`, as in RTXPT (it shades misses inline, unsorted) |
 
 Restrictions: `noser` can't be combined with `anyhit`, `ch` or `miss`. The parser rejects those
 combinations, and a rejected spec is logged as `perf: bad variant`.

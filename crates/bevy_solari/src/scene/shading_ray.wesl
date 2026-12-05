@@ -9,8 +9,11 @@
 //! - `MISS_SHADER`: sample the environment in the miss stage.
 //! - Reorder hint: material id (default), `REORDER_HIT_MISS`, `REORDER_HIT_OBJECT` (no user hint),
 //!   `REORDER_PATH` (material + caller path state), `REORDER_RESOLVED` (reorder after resolving,
-//!   by roughness/metallic/emissive), `REORDER_NONE`. `constants::REORDER_BITS` hint bits.
+//!   by roughness/metallic/emissive), `REORDER_TERMINATE` (1 bit: the path likely terminates at
+//!   this hit, RTXPT's hint), `REORDER_MATERIAL_TERMINATE` (material, then the terminate bit),
+//!   `REORDER_NONE`. `constants::REORDER_BITS` hint bits.
 //! - `REORDER_FIRST_BOUNCE_ONLY`: only reorder when `bounce == 0`.
+//! - `REORDER_HITS_ONLY`: misses skip `reorderThread` (RTXPT shades misses inline, unsorted).
 //! - `COMPUTE_ENTRY`: the pipeline is a compute pipeline; implies `NO_SER`.
 
 import package::scene::bindings::{tlas, material_ids, trace_ray, passes_alpha_test, resolve_ray_hit_full, resolve_ray_hit_full_at, ResolvedRayHitFull, RAY_NO_CULL};
@@ -69,9 +72,17 @@ fn shading_miss(payload: ShadingPayload, ray_direction: vec3<f32>) -> ShadingPay
     return p;
 }
 
-/// Groups threads before shading. `path_bits` (2 bits) describe the caller's path state.
+/// `path_bits`: caller path state. Bit 0: first bounce. Bit 1: diffuse lobe sampled. Bit 2: the path
+/// likely terminates at this hit.
+const PATH_BIT_TERMINATES = 4u;
+
+/// Groups threads before shading.
 fn reorder_hint(intersection: RayIntersection, path_bits: u32) -> u32 {
     let all_ones = (1u << constants::REORDER_BITS) - 1u;
+    let terminates = select(0u, 1u, (path_bits & PATH_BIT_TERMINATES) != 0u);
+    @if(REORDER_TERMINATE) {
+        return terminates;
+    }
     @if(REORDER_HIT_MISS) {
         return select(1u, 0u, intersection.kind == RAY_QUERY_INTERSECTION_NONE);
     }
@@ -79,6 +90,11 @@ fn reorder_hint(intersection: RayIntersection, path_bits: u32) -> u32 {
     let material_id = material_ids[intersection.instance_custom_data];
     @if(REORDER_PATH) {
         return (material_id % (all_ones >> 2u)) | ((path_bits & 3u) << (constants::REORDER_BITS - 2u));
+    }
+    @if(REORDER_MATERIAL_TERMINATE) {
+        // The driver sorts by shader id first, then the hint's MSB down. RTXPT's shader id is the
+        // material, so put the material above the terminate bit.
+        return ((material_id % (all_ones >> 1u)) << 1u) | terminates;
     }
     return material_id % all_ones;
 }
@@ -130,6 +146,9 @@ fn trace_shading_ray(ray_origin: vec3<f32>, ray_direction: vec3<f32>, ray_t_min:
         @if(REORDER_FIRST_BOUNCE_ONLY) {
             reorder = bounce == 0u;
         }
+        @if(REORDER_HITS_ONLY) {
+            reorder = reorder && result.ray.kind != RAY_QUERY_INTERSECTION_NONE;
+        }
 
         // Reorder before shading
         @if(!REORDER_NONE && !REORDER_RESOLVED) {
@@ -137,7 +156,11 @@ fn trace_shading_ray(ray_origin: vec3<f32>, ray_direction: vec3<f32>, ray_t_min:
                 @if(REORDER_HIT_OBJECT) {
                     reorderThread(&hit);
                 } @else {
-                    reorderThread(&hit, reorder_hint(result.ray, path_bits), constants::REORDER_BITS);
+                    @if(REORDER_TERMINATE) {
+                        reorderThread(&hit, reorder_hint(result.ray, path_bits), 1u);
+                    } @else {
+                        reorderThread(&hit, reorder_hint(result.ray, path_bits), constants::REORDER_BITS);
+                    }
                 }
             }
         }

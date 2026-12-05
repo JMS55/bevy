@@ -24,9 +24,11 @@
 //!   cover 8x8 tiles like compute workgroups, instead of (width, height).
 //! - `reorder=<mode>`: reorder hint. `material` (default), `hitmiss`, `hitobject` (no user hint),
 //!   `path` (material + path state bits), `resolved` (reorder after resolving the surface, by
-//!   roughness/metallic/emissive), `none` (never reorder).
+//!   roughness/metallic/emissive), `terminate` (1 bit: the path likely terminates at this hit, as
+//!   in RTXPT), `material_terminate` (material, then the terminate bit), `none` (never reorder).
 //! - `bits=<n>`: number of reorder hint bits (default 16).
 //! - `reorder_first`: only reorder the first bounce of a path.
+//! - `reorder_hits`: only hits reorder; misses skip `reorderThread` (as in RTXPT).
 //!
 //! BLAS flags are fixed when BLASes are built, so `SOLARI_NO_DUPLICATE_ANY_HIT=1` (sets
 //! `NO_DUPLICATE_ANY_HIT_INVOCATION` on alpha-masked geometry) is a startup-only switch.
@@ -53,6 +55,7 @@ pub struct SolariExperiment {
     pub reorder: ReorderMode,
     pub reorder_bits: u32,
     pub reorder_first_bounce_only: bool,
+    pub reorder_hits_only: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -62,6 +65,8 @@ pub enum ReorderMode {
     HitObject,
     Path,
     Resolved,
+    Terminate,
+    MaterialTerminate,
     None,
 }
 
@@ -80,6 +85,7 @@ impl Default for SolariExperiment {
             reorder: ReorderMode::Material,
             reorder_bits: 16,
             reorder_first_bounce_only: false,
+            reorder_hits_only: false,
         }
     }
 }
@@ -113,6 +119,7 @@ impl SolariExperiment {
                 "wc_alphatest" => variant.world_cache_alpha_test = true,
                 "swizzle" => variant.tile_swizzle = true,
                 "reorder_first" => variant.reorder_first_bounce_only = true,
+                "reorder_hits" => variant.reorder_hits_only = true,
                 _ => {
                     if let Some(mode) = flag.strip_prefix("reorder=") {
                         variant.reorder = match mode {
@@ -121,6 +128,8 @@ impl SolariExperiment {
                             "hitobject" => ReorderMode::HitObject,
                             "path" => ReorderMode::Path,
                             "resolved" => ReorderMode::Resolved,
+                            "terminate" => ReorderMode::Terminate,
+                            "material_terminate" => ReorderMode::MaterialTerminate,
                             "none" => ReorderMode::None,
                             _ => return Err(format!("unknown reorder mode {mode:?}")),
                         };
@@ -168,12 +177,15 @@ impl SolariExperiment {
         flag(self.shading_payload(), "SHADING_PAYLOAD");
         flag(self.tile_swizzle, "TILE_SWIZZLE");
         flag(self.reorder_first_bounce_only, "REORDER_FIRST_BOUNCE_ONLY");
+        flag(self.reorder_hits_only, "REORDER_HITS_ONLY");
         match self.reorder {
             ReorderMode::Material => {}
             ReorderMode::HitMiss => flag(true, "REORDER_HIT_MISS"),
             ReorderMode::HitObject => flag(true, "REORDER_HIT_OBJECT"),
             ReorderMode::Path => flag(true, "REORDER_PATH"),
             ReorderMode::Resolved => flag(true, "REORDER_RESOLVED"),
+            ReorderMode::Terminate => flag(true, "REORDER_TERMINATE"),
+            ReorderMode::MaterialTerminate => flag(true, "REORDER_MATERIAL_TERMINATE"),
             ReorderMode::None => flag(true, "REORDER_NONE"),
         }
         defs

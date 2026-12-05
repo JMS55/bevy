@@ -769,7 +769,7 @@ impl SolariLightingPipelines {
             // on the 5080 once reorderThread forces the round trip). ReSTIR keeps lean.
             if restir {
                 experiment_defs.retain(
-                    |def| !matches!(def, ShaderDefVal::Bool(name, _) if name == "PACK_LIVE_STATE"),
+                    |def| !matches!(def, ShaderDefVal::Bool(name, _) if name == "PACK_LIVE_STATE" || name == "PACK_MORE"),
                 );
             }
             shader_defs.extend(experiment_defs);

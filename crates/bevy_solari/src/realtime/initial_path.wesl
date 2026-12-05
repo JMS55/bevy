@@ -101,20 +101,20 @@ fn generate_initial_path(world_position: vec3<f32>, world_normal: vec3<f32>, mat
     var psr = psr_init(world_normal, material);
     // PACK_LIVE_STATE: the only x1 fact the loop needs after a trace, everything else is reloaded
     @if(PACK_LIVE_STATE && DLSS_RR_GUIDE_BUFFERS)
-    let primary_glossy = primary_surface_glossy(material);
+    var primary_glossy = primary_surface_glossy(material);
 
     for (var bounce = 0u; bounce < constants.max_bounces; bounce++) {
         let NdotV = max(dot(path.normal, path.wo), 0.0001);
         let F_ab = F_AB(path.material.perceptual_roughness, NdotV);
 
         // Sample lights via NEE
-        let di_samples = select(constants.secondary_local_light_samples, constants.primary_local_light_samples, bounce == 0u);
+        var di_samples = select(constants.secondary_local_light_samples, constants.primary_local_light_samples, bounce == 0u);
         generate_nee_candidate(&path, F_ab, di_samples, workgroup_id, bounce, rng);
 
         // Sample the BRDF and trace the next ray
         var next_bounce = evaluate_and_sample_brdf(path.wo, path.normal, path.material, F_ab, rng);
         if next_bounce.pdf == 0.0 { break; }
-        let ray_cone = ray_cone_apply_roughness(path.ray_cone, path.material.roughness, next_bounce.diffuse_selected, bounce == 0u);
+        var ray_cone = ray_cone_apply_roughness(path.ray_cone, path.material.roughness, next_bounce.diffuse_selected, bounce == 0u);
         // Bit 2: terminate_into_cache will likely end the path at this hit (wide lobe or last bounce)
         let likely_terminates = 1.0 / next_bounce.pdf >= CACHE_TERMINATION_MIN_SOLID_ANGLE || bounce == constants.max_bounces - 1u;
         let path_bits = select(0u, 1u, bounce == 0u) | select(0u, 2u, next_bounce.diffuse_selected) | select(0u, 4u, likely_terminates);
@@ -123,7 +123,7 @@ fn generate_initial_path(world_position: vec3<f32>, world_normal: vec3<f32>, mat
         // so path.normal, path.wo, path.material and F_ab are dead across it (SER spills every value
         // live across reorderThread).
         @if(LEAN_LIVE_STATE)
-        let p_nee = nee_probability(path.material);
+        var p_nee = nee_probability(path.material);
         @if(LEAN_LIVE_STATE && RESTIR)
         if bounce == 0u {
             // At bounce 0 the path vertex is x1, so path.* and F_ab equal the x1 values
@@ -148,9 +148,22 @@ fn generate_initial_path(world_position: vec3<f32>, world_normal: vec3<f32>, mat
         }
 
         @if(PACK_LIVE_STATE)
-        let packed_path = pack_path_state(path);
+        var packed_path = pack_path_state(path);
         @if(PACK_LIVE_STATE && DLSS_RR_GUIDE_BUFFERS)
         let packed_psr = pack_psr_state(psr);
+        // PACK_MORE: the loop's scalars too. The BRDF pdf rides in the throughput's spare f16 and the PSR
+        // reflection length in the PSR throughput's; the ray cone, NEE scale, bounce and every flag in
+        // two more words.
+        @if(PACK_MORE) {
+            packed_path.throughput.y = pack2x16float(vec2(path.throughput_past_first_hit.z, min(next_bounce.pdf, 65504.0)));
+        }
+        @if(PACK_MORE)
+        var loop_flags = select(0u, 1u, next_bounce.diffuse_selected);
+        @if(PACK_MORE && DLSS_RR_GUIDE_BUFFERS) {
+            loop_flags |= psr_flags(psr, primary_glossy);
+        }
+        @if(PACK_MORE)
+        let packed_loop = pack_loop_state(ray_cone, p_nee * f32(di_samples), bounce, loop_flags);
 
         let shading_ray = trace_shading_ray(path.ray_origin, next_bounce.wi, RAY_T_MIN, RAY_T_MAX, RAY_FLAG_NONE, ray_cone, path_bits, bounce);
         let ray = shading_ray.ray;
@@ -159,6 +172,22 @@ fn generate_initial_path(world_position: vec3<f32>, world_normal: vec3<f32>, mat
         unpack_path_state(&path, packed_path);
         @if(PACK_LIVE_STATE && DLSS_RR_GUIDE_BUFFERS)
         unpack_psr_state(&psr, packed_psr);
+        @if(PACK_MORE) {
+            let loop_state = unpack_loop_state(packed_loop);
+            ray_cone = loop_state.ray_cone;
+            // The emissive MIS weight only needs p_nee * di_samples
+            p_nee = loop_state.nee_scale;
+            di_samples = 1u;
+            bounce = loop_state.bounce;
+            next_bounce.diffuse_selected = (loop_state.flags & 1u) != 0u;
+            next_bounce.pdf = unpack2x16float(packed_path.throughput.y).y;
+            @if(DLSS_RR_GUIDE_BUFFERS) {
+                psr.finished = (loop_state.flags & 2u) != 0u;
+                psr.replace_fully = (loop_state.flags & 4u) != 0u;
+                psr.mirror_parity_odd = (loop_state.flags & 8u) != 0u;
+                primary_glossy = (loop_state.flags & 16u) != 0u;
+            }
+        }
         @if(PACK_LIVE_STATE) {
             next_bounce.wi = shading_ray.direction;
         }
@@ -679,19 +708,94 @@ fn unpack_path_state(path: ptr<function, PathState>, p: PackedPathState) {
     }
 }
 
+/// PACK_MORE: the throughput (a product of Fresnel terms in [0, 1]) as rgb9e5, and the rotor as its
+/// three smallest components (15 bits each, the dropped one rebuilt from unit length, its index in 2
+/// bits) next to the reflection length as f16.
 @if(PACK_LIVE_STATE && DLSS_RR_GUIDE_BUFFERS)
 struct PackedPsrState {
-    throughput: vec2<u32>,
+    @if(!PACK_MORE) throughput: vec2<u32>,
+    @if(PACK_MORE) throughput: u32,
     mirror_rotor: vec2<u32>,
 }
 
-@if(PACK_LIVE_STATE && DLSS_RR_GUIDE_BUFFERS)
+@if(PACK_LIVE_STATE && DLSS_RR_GUIDE_BUFFERS && !PACK_MORE)
 fn pack_psr_state(psr: PsrState) -> PackedPsrState {
     return PackedPsrState(pack_f16x3(psr.throughput), vec2(pack2x16snorm(psr.mirror_rotor.xy), pack2x16snorm(psr.mirror_rotor.zw)));
 }
 
+@if(PACK_MORE && DLSS_RR_GUIDE_BUFFERS)
+fn pack_psr_state(psr: PsrState) -> PackedPsrState {
+    return PackedPsrState(vec3_to_rgb9e5_(psr.throughput), pack_rotor_and_length(psr.mirror_rotor, psr.reflection_length));
+}
+
+/// `q` and `-q` are the same rotation (`mirror_rotor` is only used as a sandwich product), so the
+/// dropped (largest) component is made positive and rebuilt as sqrt(1 - |rest|^2).
+@if(PACK_MORE && DLSS_RR_GUIDE_BUFFERS)
+fn pack_rotor_and_length(q: vec4<f32>, reflection_length: f32) -> vec2<u32> {
+    let a = abs(q);
+    var largest = 3u;
+    var rest = q.xyz;
+    var dropped = q.w;
+    if a.x >= max(a.y, max(a.z, a.w)) {
+        largest = 0u; rest = q.yzw; dropped = q.x;
+    } else if a.y >= max(a.z, a.w) {
+        largest = 1u; rest = q.xzw; dropped = q.y;
+    } else if a.z >= a.w {
+        largest = 2u; rest = q.xyw; dropped = q.z;
+    }
+    rest *= select(1.0, -1.0, dropped < 0.0);
+    // The rest lie in [-1/sqrt(2), 1/sqrt(2)]
+    let u = vec3<u32>(round(saturate(rest * 0.70710678 + 0.5) * 32767.0));
+    return vec2(u.x | (u.y << 15u) | (largest << 30u), u.z | (pack2x16float(vec2(reflection_length, 0.0)) << 16u));
+}
+
+@if(PACK_MORE && DLSS_RR_GUIDE_BUFFERS)
+fn unpack_rotor(p: vec2<u32>) -> vec4<f32> {
+    let u = vec3(p.x & 0x7fffu, (p.x >> 15u) & 0x7fffu, p.y & 0x7fffu);
+    let rest = (vec3<f32>(u) / 32767.0 - 0.5) * 1.41421356;
+    let dropped = sqrt(max(1.0 - dot(rest, rest), 0.0));
+    switch p.x >> 30u {
+        case 0u: { return vec4(dropped, rest); }
+        case 1u: { return vec4(rest.x, dropped, rest.yz); }
+        case 2u: { return vec4(rest.xy, dropped, rest.z); }
+        default: { return vec4(rest, dropped); }
+    }
+}
+
+@if(PACK_MORE)
+struct LoopState {
+    ray_cone: RayCone,
+    nee_scale: f32,
+    bounce: u32,
+    flags: u32,
+}
+
+/// PACK_MORE: the ray cone as two f16s, then the NEE scale (f16) | bounce (8 bits) | flags (8 bits).
+@if(PACK_MORE)
+fn pack_loop_state(ray_cone: RayCone, nee_scale: f32, bounce: u32, flags: u32) -> vec2<u32> {
+    let cone = pack2x16float(vec2(ray_cone.width, ray_cone.spread_angle));
+    return vec2(cone, (pack2x16float(vec2(nee_scale, 0.0)) & 0xffffu) | (bounce << 16u) | (flags << 24u));
+}
+
+@if(PACK_MORE)
+fn unpack_loop_state(p: vec2<u32>) -> LoopState {
+    let cone = unpack2x16float(p.x);
+    return LoopState(RayCone(cone.x, cone.y), unpack2x16float(p.y & 0xffffu).x, (p.y >> 16u) & 0xffu, p.y >> 24u);
+}
+
+@if(PACK_MORE && DLSS_RR_GUIDE_BUFFERS)
+fn psr_flags(psr: PsrState, primary_glossy: bool) -> u32 {
+    return select(0u, 2u, psr.finished) | select(0u, 4u, psr.replace_fully) | select(0u, 8u, psr.mirror_parity_odd) | select(0u, 16u, primary_glossy);
+}
+
 @if(PACK_LIVE_STATE && DLSS_RR_GUIDE_BUFFERS)
 fn unpack_psr_state(psr: ptr<function, PsrState>, p: PackedPsrState) {
-    (*psr).throughput = unpack_f16x3(p.throughput);
-    (*psr).mirror_rotor = vec4(unpack2x16snorm(p.mirror_rotor.x), unpack2x16snorm(p.mirror_rotor.y));
+    @if(PACK_MORE) {
+        (*psr).throughput = rgb9e5_to_vec3_(p.throughput);
+        (*psr).mirror_rotor = unpack_rotor(p.mirror_rotor);
+        (*psr).reflection_length = unpack2x16float(p.mirror_rotor.y >> 16u).x;
+    } @else {
+        (*psr).throughput = unpack_f16x3(p.throughput);
+        (*psr).mirror_rotor = vec4(unpack2x16snorm(p.mirror_rotor.x), unpack2x16snorm(p.mirror_rotor.y));
+    }
 }

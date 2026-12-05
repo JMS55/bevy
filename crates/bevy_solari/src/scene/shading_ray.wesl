@@ -161,6 +161,10 @@ fn trace_shading_ray(ray_origin: vec3<f32>, ray_direction: vec3<f32>, ray_t_min:
 
         // PACK_LIVE_STATE: the direction doesn't cross the reorder, it's read back from the hit object
         var direction = ray_direction;
+        // PACK_MORE: the cone (texture LOD at the hit) crosses the reorder as two f16s
+        var cone = ray_cone;
+        @if(PACK_MORE)
+        let packed_cone = pack2x16float(vec2(ray_cone.width, ray_cone.spread_angle));
 
         var reorder = true;
         @if(REORDER_FIRST_BOUNCE_ONLY) {
@@ -195,6 +199,10 @@ fn trace_shading_ray(ray_origin: vec3<f32>, ray_direction: vec3<f32>, ray_t_min:
             direction = hitObjectGetWorldRayDirection(&hit);
             result.direction = direction;
         }
+        @if(PACK_MORE) {
+            let unpacked_cone = unpack2x16float(packed_cone);
+            cone = RayCone(unpacked_cone.x, unpacked_cone.y);
+        }
 
         @if(SHADING_PAYLOAD) {
             @if(CLOSEST_HIT_SHADING) {
@@ -207,7 +215,7 @@ fn trace_shading_ray(ray_origin: vec3<f32>, ray_direction: vec3<f32>, ray_t_min:
             @if(CLOSEST_HIT_SHADING) {
                 result.hit = shading_payload.hit;
             } @else {
-                result.hit = resolve_ray_hit_full(result.ray, -direction, ray_cone_propagate(ray_cone, result.ray.t).width);
+                result.hit = resolve_ray_hit_full(result.ray, -direction, ray_cone_propagate(cone, result.ray.t).width);
             }
         } else {
             @if(MISS_SHADER) {

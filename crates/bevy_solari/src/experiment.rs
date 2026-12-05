@@ -37,6 +37,9 @@
 //!   (bounce-0 reuse tests computed before it, rare PSR branches reload the G-buffer), and pack the
 //!   path state across it: f16 throughputs, rgb9e5 radiance, snorm16 PSR rotor; the ray direction is
 //!   read back from the hit object. Without ReSTIR only: with ReSTIR it is just `lean`.
+//! - `pack2`: `pack`, plus the loop's scalars across the trace: ray cone, BRDF pdf, NEE scale and PSR
+//!   reflection length as f16 (two in spare f16 slots of the packed throughputs), bounce and every
+//!   bool in one word. Without ReSTIR only.
 //!   Lossy, but only in rounding.
 //! - `wg8x4`: 8x4 pixel "workgroups" (the light tile is picked per workgroup) instead of 8x8, so one
 //!   is warp-sized. Not with `swizzle`.
@@ -73,6 +76,7 @@ pub struct SolariExperiment {
     pub lean_live_state: bool,
     pub live_state_probe: bool,
     pub pack_live_state: bool,
+    pub pack_more: bool,
     pub workgroup_8x4: bool,
 }
 
@@ -108,6 +112,7 @@ impl Default for SolariExperiment {
             lean_live_state: false,
             live_state_probe: false,
             pack_live_state: false,
+            pack_more: false,
             workgroup_8x4: false,
         }
     }
@@ -147,6 +152,11 @@ impl SolariExperiment {
                 "lean" => variant.lean_live_state = true,
                 "probe" => variant.live_state_probe = true,
                 "pack" => {
+                    variant.pack_live_state = true;
+                    variant.lean_live_state = true;
+                }
+                "pack2" => {
+                    variant.pack_more = true;
                     variant.pack_live_state = true;
                     variant.lean_live_state = true;
                 }
@@ -199,6 +209,9 @@ impl SolariExperiment {
         }
         if self.pack_live_state {
             defs.push("PACK_LIVE_STATE".into());
+        }
+        if self.pack_more {
+            defs.push("PACK_MORE".into());
         }
         if compute {
             defs.push("COMPUTE_ENTRY".into());

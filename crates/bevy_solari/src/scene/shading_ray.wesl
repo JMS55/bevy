@@ -27,6 +27,7 @@ import package::scene::sampling::sample_environment_map_light;
 import package::scene::ray_cone::{RayCone, ray_cone_propagate};
 @if(REORDER_TERMINATE_EXACT) import package::realtime::bindings::view;
 @if(REORDER_TERMINATE_EXACT) import package::realtime::world_cache_query::cache_terminates_at_hit;
+@if(TERMINATE_EXACT_DOUBLE_SIDED) import package::scene::bindings::{materials, MATERIAL_FLAG_DOUBLE_SIDED};
 
 enable wgpu_ray_query;
 enable wgpu_ray_tracing_pipeline;
@@ -92,7 +93,14 @@ const PATH_BIT_CACHE_CHECKS = 8u;
 /// path; a wide-lobe ray ends it only if it leaves its cache cell.
 @if(REORDER_TERMINATE_EXACT)
 fn terminate_exact_hint(intersection: RayIntersection, ray_origin: vec3<f32>, ray_direction: vec3<f32>, path_bits: u32) -> u32 {
-    if intersection.kind == RAY_QUERY_INTERSECTION_NONE || !intersection.front_face { return 1u; }
+    if intersection.kind == RAY_QUERY_INTERSECTION_NONE { return 1u; }
+    var back_face_ends = !intersection.front_face;
+    // exact_ds: a back face only ends the path on a single-sided material (two loads, back faces only)
+    @if(TERMINATE_EXACT_DOUBLE_SIDED)
+    if back_face_ends {
+        back_face_ends = (materials[material_ids[intersection.instance_custom_data]].flags & MATERIAL_FLAG_DOUBLE_SIDED) == 0u;
+    }
+    if back_face_ends { return 1u; }
     if (path_bits & PATH_BIT_TERMINATES) == 0u { return 0u; }
     if (path_bits & PATH_BIT_CACHE_CHECKS) == 0u { return 1u; }
     let hit_position = ray_origin + ray_direction * intersection.t;

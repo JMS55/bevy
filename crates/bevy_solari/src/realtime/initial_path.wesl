@@ -298,7 +298,7 @@ fn generate_initial_path(world_position: vec3<f32>, world_normal: vec3<f32>, mat
         // Try terminating into the world cache
         let terminated = terminate_into_cache(&path, ray, ray_hit, p_brdf, bounce, rng);
         @if(TERMINATE_STATS)
-        record_terminate_stats(path_bits, ray.front_face, ray.t, ray_hit.world_position, terminated || bounce == constants.max_bounces - 1u);
+        record_terminate_stats(path_bits, ray.front_face, ray_hit.double_sided, ray.t, ray_hit.world_position, terminated || bounce == constants.max_bounces - 1u);
         if terminated {
             break;
         }
@@ -575,10 +575,13 @@ fn generate_environment_map_light_candidate(
 /// `terminate_stats` variant: [hint * 2 + path ended at this hit] for `terminate` (0-3) and
 /// `terminate_exact` (4-7). Same logic as `terminate_exact_hint` in shading_ray.wesl.
 @if(TERMINATE_STATS)
-fn record_terminate_stats(path_bits: u32, front_face: bool, t: f32, hit_position: vec3<f32>, ended: bool) {
+fn record_terminate_stats(path_bits: u32, front_face: bool, double_sided: bool, t: f32, hit_position: vec3<f32>, ended: bool) {
     let hint = (path_bits & 4u) != 0u;
-    var exact = !front_face || hint;
-    if front_face && (path_bits & 8u) != 0u {
+    var back_face_ends = !front_face;
+    @if(TERMINATE_EXACT_DOUBLE_SIDED)
+    back_face_ends = back_face_ends && !double_sided;
+    var exact = back_face_ends || hint;
+    if !back_face_ends && (path_bits & 8u) != 0u {
         exact = cache_terminates_at_hit(true, t, hit_position, view.world_position);
     }
     let e = select(0u, 1u, ended);

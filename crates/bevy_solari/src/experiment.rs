@@ -48,6 +48,9 @@
 //!   is warp-sized. Not with `swizzle`.
 //! - `probe`: measurement only. No SER, plus a `traceRay` where SER would reorder, so Nsight's ray
 //!   tracing live state view can report what is live there (see solari_variants/README.md).
+//! - `exact_ds`: with `reorder=terminate_exact` (and `terminate_stats`), a back face only counts as
+//!   ending the path on single-sided materials, as in `terminate_into_cache` (two loads, back faces
+//!   only).
 //! - `pack_noquant`: measurement only. `pack` without its f16/rgb9e5 copies: only the x1 reload and
 //!   the pre-trace throughput folding.
 //! - `terminate_stats`: measurement only. Counts, at every hit of the lighting pass, how the
@@ -88,6 +91,7 @@ pub struct SolariExperiment {
     pub workgroup_8x4: bool,
     pub terminate_stats: bool,
     pub pack_no_quant: bool,
+    pub terminate_exact_double_sided: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -127,6 +131,7 @@ impl Default for SolariExperiment {
             workgroup_8x4: false,
             terminate_stats: false,
             pack_no_quant: false,
+            terminate_exact_double_sided: false,
         }
     }
 }
@@ -165,6 +170,7 @@ impl SolariExperiment {
                 "lean" => variant.lean_live_state = true,
                 "probe" => variant.live_state_probe = true,
                 "terminate_stats" => variant.terminate_stats = true,
+                "exact_ds" => variant.terminate_exact_double_sided = true,
                 "pack_noquant" => {
                     variant.pack_no_quant = true;
                     variant.pack_live_state = true;
@@ -241,6 +247,9 @@ impl SolariExperiment {
         }
         if self.pack_no_quant {
             defs.push("PACK_NO_QUANT".into());
+        }
+        if self.terminate_exact_double_sided {
+            defs.push("TERMINATE_EXACT_DOUBLE_SIDED".into());
         }
         if compute {
             defs.push("COMPUTE_ENTRY".into());

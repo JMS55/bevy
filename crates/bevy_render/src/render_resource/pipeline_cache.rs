@@ -144,7 +144,30 @@ fn load_module(
         ShaderCacheSource::SpirV(_) => {
             unimplemented!("Enable feature \"shader_format_spirv\" to use SPIR-V shaders")
         }
-        ShaderCacheSource::Wgsl(src) => ShaderSource::Wgsl(Cow::Owned(src)),
+        ShaderCacheSource::Wgsl(src) => {
+            // LOCAL PROFILING HOOK (not for commit): dump ray tracing WGSL for the GLSL round trip
+            if let Ok(dir) = std::env::var("BEVY_DUMP_WGSL") {
+                if src.contains("@ray_generation") {
+                    use core::hash::{Hash, Hasher};
+                    let mut lines: Vec<&str> = src.lines().collect();
+                    lines.sort_unstable();
+                    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                    lines.hash(&mut hasher);
+                    let mut name = String::new();
+                    for part in src.split("@ray_generation").skip(1) {
+                        if let Some(rest) = part.split("fn ").nth(1) {
+                            name.push_str(rest.split('(').next().unwrap_or("").trim());
+                            name.push('_');
+                        }
+                    }
+                    let path = std::path::Path::new(&dir).join(format!("{name}{:016x}.wgsl", hasher.finish()));
+                    let _ = std::fs::create_dir_all(&dir);
+                    let _ = std::fs::write(&path, &src);
+                    bevy_log::info!("bevy_dump_wgsl: {}", path.display());
+                }
+            }
+            ShaderSource::Wgsl(Cow::Owned(src))
+        }
     };
     let module_descriptor = ShaderModuleDescriptor {
         label: None,
@@ -812,6 +835,35 @@ impl PipelineCache {
                     .iter()
                     .map(|(k, v)| (k.as_ref(), *v))
                     .collect();
+                // LOCAL PROFILING HOOK (not for commit): BEVY_RT_SPIRV_DIR/<label>.spv replaces the ray
+                // generation stage (entry point `main`) through SPIR-V passthrough
+                #[cfg(feature = "spirv_shader_passthrough")]
+                let rgen_override = descriptor.label.as_deref().and_then(|label| {
+                    let dir = std::env::var("BEVY_RT_SPIRV_DIR").ok()?;
+                    let bytes = std::fs::read(std::path::Path::new(&dir).join(format!("{label}.spv"))).ok()?;
+                    bevy_log::info!("bevy_rt_spirv: {label}");
+                    let words: Vec<u32> = bytes
+                        .chunks_exact(4)
+                        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                        .collect();
+                    // SAFETY: local profiling only
+                    Some(unsafe {
+                        device.wgpu_device().create_shader_module_passthrough(
+                            wgpu::ShaderModuleDescriptorPassthrough {
+                                label: Some(label),
+                                spirv: Some(Cow::Owned(words)),
+                                entry_points: Cow::Owned(vec![wgpu::PassthroughShaderEntryPoint {
+                                    name: "main".into(),
+                                    workgroup_size: (0, 0, 0),
+                                }]),
+                                ..Default::default()
+                            },
+                        )
+                    })
+                });
+                #[cfg(not(feature = "spirv_shader_passthrough"))]
+                let rgen_override: Option<wgpu::ShaderModule> = None;
+
                 let stage = |entry_point| RayTracingStage {
                     module: &module,
                     entry_point: Some(entry_point),
@@ -831,7 +883,17 @@ impl PipelineCache {
                 let raw_descriptor = RawRayTracingPipelineDescriptor {
                     label: descriptor.label.as_deref(),
                     layout: layout.as_ref().map(|layout| -> &PipelineLayout { layout }),
-                    ray_generation: stage(&descriptor.ray_generation_entry_point),
+                    ray_generation: match &rgen_override {
+                        Some(rgen) => RayTracingStage {
+                            module: rgen,
+                            entry_point: Some("main"),
+                            compilation_options: PipelineCompilationOptions {
+                                constants: &constants,
+                                zero_initialize_workgroup_memory: false,
+                            },
+                        },
+                        None => stage(&descriptor.ray_generation_entry_point),
+                    },
                     miss: stage(&descriptor.miss_entry_point),
                     intersections: &intersections,
                     max_recursion_depth: descriptor.max_recursion_depth,

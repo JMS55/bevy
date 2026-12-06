@@ -4,6 +4,8 @@
 set -e
 H=$(cd "$(dirname "$0")" && pwd)
 cd "$H/.."
+mkdir -p "$H/exe" "$H/bin"
+# The workspace needs rust 1.100+: set RUSTUP_TOOLCHAIN if your default toolchain is older
 F="bevy/bevy_solari bevy/https bevy/free_camera bevy/dlss zero_day/dlss bevy/embedded_watcher"
 for set in base 61; do
   if [ $set = base ]; then git checkout 109858f603 -- crates/bevy_solari/src; else git checkout HEAD -- crates/bevy_solari/src; fi

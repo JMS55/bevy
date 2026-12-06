@@ -14,6 +14,8 @@ LABEL = os.path.join(HERE, "perf", "label.txt")
 csvp, name, cycles, per, root, marker = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4]), sys.argv[5], sys.argv[6]
 variants = sys.argv[7:]
 LIGHTING = "solari_lighting/lighting/elapsed_gpu"
+# Windows discarded at the start of each phase (reload + recompile of every Solari pipeline)
+DISCARD = 2
 
 
 def rows(label):
@@ -31,6 +33,19 @@ def install(v):
     for src in srcs:
         shutil.copyfile(src, os.path.join(root, os.path.relpath(src, vdir)))
         time.sleep(0.05)
+    # A pipeline that failed on a half-installed set isn't always recompiled once the set is complete
+    # (seen as a variant measuring ~10% too fast), so rewrite every Solari shader: every pipeline then
+    # recompiles from the final files
+    time.sleep(1.0)
+    solari = os.path.join(root, "crates", "bevy_solari", "src")
+    for dp, _, fs in os.walk(solari):
+        for fn in fs:
+            if fn.endswith(".wesl"):
+                path = os.path.join(dp, fn)
+                with open(path, "rb") as f:
+                    data = f.read()
+                with open(path, "wb") as f:
+                    f.write(data)
     if os.path.exists(os.path.join(vdir, "WG84")):
         open(marker, "w").close()
     elif os.path.exists(marker):
@@ -43,7 +58,7 @@ def phase(label, v):
         f.write(label)
     t0 = time.time()
     while time.time() - t0 < 300:
-        if sum(1 for r in rows(label) if r[1].endswith(LIGHTING)) >= per + 1:
+        if sum(1 for r in rows(label) if r[1].endswith(LIGHTING)) >= per + DISCARD:
             return
         time.sleep(1)
     print("timeout in", label, flush=True)
@@ -60,13 +75,13 @@ with open(LABEL, "w") as f:
 
 
 def window_vals(v, i, span):
-    return [float(r[2]) for r in rows(f"{name}_{v}_{i}") if r[1].endswith(span)][1:]
+    return [float(r[2]) for r in rows(f"{name}_{v}_{i}") if r[1].endswith(span)][DISCARD:]
 
 
 def total_windows(v, i):
     rs = [r for r in rows(f"{name}_{v}_{i}") if r[1].startswith("render/solari_lighting/") and r[1].endswith("/elapsed_gpu")]
     spans = sorted(set(r[1] for r in rs))
-    per_span = {sp: [float(r[2]) for r in rs if r[1] == sp][1:] for sp in spans}
+    per_span = {sp: [float(r[2]) for r in rs if r[1] == sp][DISCARD:] for sp in spans}
     n = min(len(x) for x in per_span.values()) if per_span else 0
     return [sum(per_span[sp][k] for sp in spans) for k in range(n)]
 

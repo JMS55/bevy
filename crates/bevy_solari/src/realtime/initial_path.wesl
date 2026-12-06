@@ -4,7 +4,8 @@ import bevy_render::maths::PI;
 import bevy_render::utils::octahedral_encode;
 import package::scene::brdf::{brdf_eval_context, brdf_pdf, BrdfEvalContext, evaluate_and_sample_brdf, evaluate_brdf, evaluate_brdf_with_context, EvaluateAndSampleBrdfResult, F_AB};
 import package::realtime::light_candidates::{candidate_light_sample, generate_directional_light_candidate, generate_local_light_candidate, light_candidate_split, local_light_candidate, LightCandidate, NO_LIGHT_TILE_SLOT};
-import package::realtime::bindings::{empty_reservoir, Reservoir, constants, view};
+import package::realtime::bindings::{empty_reservoir, Reservoir, constants, depth_buffer, gbuffer, view};
+import package::realtime::gbuffer_utils::{gpixel_resolve, ResolvedGPixel};
 import package::scene::sampling::{calculate_resolved_light_contribution, isinf, local_light_count, LightSample, NULL_LIGHT_ID, ResolvedLightSample, power_heuristic, trace_visibility, sample_environment_map_light};
 import package::scene::bindings::{MIRROR_ROUGHNESS_THRESHOLD, RAY_T_MAX, RAY_T_MIN, resolve_ray_hit_full, ResolvedMaterial, ResolvedRayHitFull, trace_ray};
 import package::realtime::world_cache_query::{get_cell_size, query_world_cache, WORLD_CACHE_CELL_LIFETIME};
@@ -92,6 +93,10 @@ fn generate_initial_path(world_position: vec3<f32>, world_normal: vec3<f32>, mat
 
     @if(DLSS_RR_GUIDE_BUFFERS)
     var psr = psr_init(world_normal, material);
+    // The only fact about x1 the mirror chain needs at every bounce. The rest is reloaded from the
+    // G-buffer in the rare branches that need it, so x1 isn't kept live through the loop.
+    @if(DLSS_RR_GUIDE_BUFFERS)
+    let primary_glossy = primary_surface_glossy(material);
 
     for (var bounce = 0u; bounce < constants.max_bounces; bounce++) {
         let NdotV = max(dot(path.normal, path.wo), 0.0001);
@@ -105,19 +110,31 @@ fn generate_initial_path(world_position: vec3<f32>, world_normal: vec3<f32>, mat
         let next_bounce = evaluate_and_sample_brdf(path.wo, path.normal, path.material, F_ab, rng);
         if next_bounce.pdf == 0.0 { break; }
         let ray_cone = ray_cone_apply_roughness(path.ray_cone, path.material.roughness, next_bounce.diffuse_selected, bounce == 0u);
+
+        // Everything that needs only this vertex is done before the trace, so path.normal, path.wo,
+        // path.material and F_ab aren't live across the ray query's traversal loop
+        let p_nee = nee_probability(path.material);
+        @if(DLSS_RR_GUIDE_BUFFERS)
+        if !psr.finished && !next_bounce.diffuse_selected {
+            psr.throughput *= psr_bounce_reflectance(path.wo, next_bounce.wi, path.normal, path.material, F_ab, isinf(next_bounce.pdf));
+        }
+        // Without ReSTIR nothing after the trace needs this bounce's throughput on its own
+        @if(!RESTIR)
+        path.throughput_past_first_hit *= next_bounce.throughput;
+
         let ray = trace_ray(path.ray_origin, next_bounce.wi, RAY_T_MIN, RAY_T_MAX, RAY_FLAG_NONE);
 
         if ray.kind == RAY_QUERY_INTERSECTION_NONE {
             @if(DLSS_RR_GUIDE_BUFFERS)
             if !psr.finished && !next_bounce.diffuse_selected {
-                psr_environment_miss(pixel_id, wo);
+                psr_environment_miss(pixel_id, normalize(view.world_position - reload_x1(pixel_id).world_position));
             }
 
             let environment_map_light_radiance = sample_environment_map_light(next_bounce.wi);
             @if(RESTIR) {
                 generate_environment_map_light_candidate(&path, next_bounce, environment_map_light_radiance, primary_F_ab, bounce, rng);
             } @else {
-                path.radiance += path.throughput_past_first_hit * next_bounce.throughput * environment_map_light_radiance;
+                path.radiance += path.throughput_past_first_hit * environment_map_light_radiance;
             }
 
             break;
@@ -133,38 +150,35 @@ fn generate_initial_path(world_position: vec3<f32>, world_normal: vec3<f32>, mat
                 // Took the non-specular lobe, so not a mirror reflection. Keep the guide-buffer defaults.
                 psr.finished = true;
             } else {
-                psr.throughput *= psr_bounce_reflectance(path.wo, next_bounce.wi, path.normal, path.material, F_ab, isinf(p_brdf));
                 psr.reflection_length += ray.t;
 
-                if !primary_surface_glossy(material) && is_delta_mirror(ray_hit.material) {
+                if !primary_glossy && is_delta_mirror(ray_hit.material) {
                     // Still in the mirror chain, fold this mirror's reflection into the chain.
                     psr = psr_chain_mirror(psr, ray_hit.world_normal);
                 } else {
                     psr.finished = true;
-                    replace_primary_surface(pixel_id, psr, ray_hit, material, world_position, world_normal, wo, primary_F_ab);
+                    let x1 = reload_x1(pixel_id);
+                    let x1_wo = normalize(view.world_position - x1.world_position);
+                    let x1_F_ab = F_AB(x1.material.perceptual_roughness, max(dot(x1.world_normal, x1_wo), 0.0001));
+                    replace_primary_surface(pixel_id, psr, ray_hit, x1.material, x1.world_position, x1.world_normal, x1_wo, x1_F_ab);
                 }
             }
         }
 
-        // Capture x2, the first BRDF-sampled hit
+        // Capture x2, the first BRDF-sampled hit (without ReSTIR the throughput is already folded in)
+        @if(RESTIR)
         if bounce == 0u {
-            @if(RESTIR) {
-                path.x2_position = ray_hit.world_position;
-                path.x2_normal = ray_hit.world_normal;
+            path.x2_position = ray_hit.world_position;
+            path.x2_normal = ray_hit.world_normal;
 
-                path.x1_brdf = evaluate_brdf(wo, next_bounce.wi, world_normal, material, primary_F_ab);
+            path.x1_brdf = evaluate_brdf(wo, next_bounce.wi, world_normal, material, primary_F_ab);
 
-                path.x2_reusable = reconnection_reusable(ray.t, p_brdf, next_bounce.wi, next_bounce.diffuse_selected, ray_hit, world_position, material.perceptual_roughness, primary_NdotV);
+            path.x2_reusable = reconnection_reusable(ray.t, p_brdf, next_bounce.wi, next_bounce.diffuse_selected, ray_hit, world_position, material.perceptual_roughness, primary_NdotV);
 
-                // The primary brdf*cos is applied at shade time, so divide it out of next_bounce.throughput
-                // to leave 1/pdf (or 1/specular_weight for mirrors, avoiding the 1/INF = 0 that would kill
-                // mirror GI).
-                path.throughput_past_first_hit *= next_bounce.throughput / max(path.x1_brdf, vec3(0.0001));
-            } @else {
-                // Nothing is reused, so there is no shade-time reconnection to factor the primary
-                // brdf*cos out for.
-                path.throughput_past_first_hit *= next_bounce.throughput;
-            }
+            // The primary brdf*cos is applied at shade time, so divide it out of next_bounce.throughput
+            // to leave 1/pdf (or 1/specular_weight for mirrors, avoiding the 1/INF = 0 that would kill
+            // mirror GI).
+            path.throughput_past_first_hit *= next_bounce.throughput / max(path.x1_brdf, vec3(0.0001));
         } else {
             // Later bounces keep the full brdf*cos/pdf for L_at_reconnection.
             path.throughput_past_first_hit *= next_bounce.throughput;
@@ -172,7 +186,7 @@ fn generate_initial_path(world_position: vec3<f32>, world_normal: vec3<f32>, mat
 
         // Resample emissive hits
         if any(ray_hit.material.emissive > vec3(0.0)) && dot(ray_hit.world_normal, -next_bounce.wi) > 0.0 {
-            generate_emissive_candidate(&path, ray_hit, next_bounce.wi, p_brdf, ray.t, di_samples, bounce, rng);
+            generate_emissive_candidate(&path, ray_hit, next_bounce.wi, p_brdf, p_nee, ray.t, di_samples, bounce, rng);
         }
 
         // Try terminating into the world cache
@@ -361,6 +375,7 @@ fn generate_emissive_candidate(
     ray_hit: ResolvedRayHitFull,
     wi: vec3<f32>,
     p_brdf: f32,
+    p_nee: f32,
     ray_t: f32,
     di_samples: u32,
     bounce: u32,
@@ -369,7 +384,6 @@ fn generate_emissive_candidate(
     let NdotV_hit = max(dot(ray_hit.world_normal, -wi), 0.0001);
     let area_pdf = 1.0 / (f32(local_light_count()) * f32(ray_hit.triangle_count) * ray_hit.triangle_area);
     let p_light = area_pdf * ray_t * ray_t / NdotV_hit;
-    let p_nee = nee_probability((*path).material);
     let emissive_mis_weight = power_heuristic(p_brdf, p_light * p_nee * f32(di_samples));
 
     @if(RESTIR) {
@@ -441,6 +455,12 @@ fn generate_environment_map_light_candidate(
         let L_at_reconnection = (*path).throughput_past_first_hit * next_bounce.throughput * environment_map_light_radiance;
         resample_reconnection_candidate(path, L_at_reconnection, rng);
     }
+}
+
+/// The primary surface, resolved from the G-buffer exactly as the caller did.
+fn reload_x1(pixel_id: vec2<u32>) -> ResolvedGPixel {
+    let depth = textureLoad(depth_buffer, pixel_id, 0);
+    return gpixel_resolve(textureLoad(gbuffer, pixel_id, 0), depth, pixel_id, view.main_pass_viewport.zw, view.world_from_clip, view.world_position);
 }
 
 fn terminate_into_cache(

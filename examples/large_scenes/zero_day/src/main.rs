@@ -11,6 +11,9 @@
     reason = "this is an example, we want to show the user progress while the example loads"
 )]
 
+#[path = "../../../3d/perf_harness.rs"]
+mod perf_harness;
+
 use std::f32::consts::{PI, TAU};
 use std::time::{Duration, Instant};
 
@@ -226,6 +229,7 @@ fn main() {
                 ..default()
             },
             RenderDiagnosticsPlugin,
+            perf_harness::PerfHarnessPlugin,
         ))
         .add_systems(Startup, setup)
         .add_systems(Update, spawn_scene_when_ready)

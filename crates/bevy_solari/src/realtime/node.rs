@@ -408,8 +408,12 @@ pub fn solari_lighting(
     if reuse_pipelines.is_some() {
         pass.dispatch_workgroups(dx, dy, 1);
     } else {
-        // no_restir.wesl's initial_and_shade uses 8x4 workgroups
-        pass.dispatch_workgroups(dx, solari_lighting_resources.view_size.y.div_ceil(4), 1);
+        // BENCH ONLY: 8x4 dispatch while the file named by AB_WG84_FILE exists, else 8x8, so the
+        // hot-reload A/B can switch workgroup size together with no_restir.wesl
+        let wg84 = std::env::var_os("AB_WG84_FILE")
+            .is_some_and(|path| std::path::Path::new(&path).exists());
+        let dy_initial = if wg84 { solari_lighting_resources.view_size.y.div_ceil(4) } else { dy };
+        pass.dispatch_workgroups(dx, dy_initial, 1);
     }
 
     if let Some((temporal_pipeline, spatial_and_shade_pipeline)) = reuse_pipelines {

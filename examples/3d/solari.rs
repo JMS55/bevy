@@ -19,7 +19,10 @@ use bevy::{
 };
 use chacha20::ChaCha8Rng;
 use rand::{RngExt, SeedableRng};
-use std::f32::consts::PI;
+use std::{
+    collections::{HashMap, HashSet},
+    f32::consts::PI,
+};
 
 #[cfg(all(feature = "dlss", not(feature = "force_disable_dlss")))]
 use bevy::{
@@ -38,7 +41,15 @@ struct Args {
     /// stress test a scene with many lights.
     #[argh(switch)]
     many_lights: Option<bool>,
+    /// use the Bistro scene (requires `assets/Bistro_Godot.glb`).
+    #[argh(switch)]
+    bistro: Option<bool>,
 }
+
+#[path = "perf_harness.rs"]
+mod perf_harness;
+#[path = "solari_dome.rs"]
+mod solari_dome;
 
 fn main() {
     let args: Args = argh::from_env();
@@ -55,16 +66,35 @@ fn main() {
         SolariPlugins,
         FreeCameraPlugin,
         RenderDiagnosticsPlugin,
+        perf_harness::PerfHarnessPlugin,
     ))
     .insert_resource(args);
 
-    if args.many_lights == Some(true) {
+    let dome = std::env::var("SOLARI_DOME").is_ok();
+    if dome {
+        app.add_systems(Startup, solari_dome::setup_dome);
+    } else if args.bistro == Some(true) {
+        app.add_systems(Startup, setup_bistro)
+            .insert_resource(BistroLocalLights {
+                enabled: true,
+                saved_emissive: HashMap::new(),
+            })
+            .init_resource::<BistroNormalMaps>()
+            .add_systems(
+                Update,
+                (
+                    toggle_bistro_local_lights,
+                    toggle_bistro_sun,
+                    toggle_bistro_normal_maps,
+                ),
+            );
+    } else if args.many_lights == Some(true) {
         app.add_systems(Startup, setup_many_lights);
     } else {
         app.add_systems(Startup, setup_pica_pica);
     }
 
-    if args.pathtracer == Some(true) {
+    if args.pathtracer == Some(true) || perf_harness::capture_pathtracer() {
         app.add_plugins(PathtracingPlugin);
     } else {
         #[cfg(all(feature = "dlss", not(feature = "force_disable_dlss")))]
@@ -72,7 +102,7 @@ fn main() {
 
         app.add_systems(Update, toggle_restir);
 
-        if args.many_lights != Some(true) {
+        if args.many_lights != Some(true) && args.bistro != Some(true) && !dome {
             app.add_systems(Update, (pause_scene, toggle_lights, patrol_path));
         }
         app.add_systems(PostUpdate, (update_control_text, update_performance_text));
@@ -381,6 +411,188 @@ fn setup_many_lights(
     ));
 }
 
+fn setup_bistro(
+    mut commands: Commands,
+    asset_server: Res<AssetServer>,
+    args: Res<Args>,
+    #[cfg(all(feature = "dlss", not(feature = "force_disable_dlss")))] dlss_rr_supported: Option<
+        Res<DlssRayReconstructionSupported>,
+    >,
+) {
+    commands
+        .spawn(WorldAssetRoot(
+            asset_server.load(GltfAssetLabel::Scene(0).from_asset("Bistro_Godot.glb")),
+        ))
+        .observe(add_raytracing_meshes_on_scene_load);
+
+    commands.spawn((
+        DirectionalLight {
+            illuminance: light_consts::lux::FULL_DAYLIGHT,
+            shadow_maps_enabled: false, // Solari replaces shadow mapping
+            ..default()
+        },
+        Transform::from_rotation(Quat::from_euler(EulerRot::XYZ, -1.0, -0.5, 0.0)),
+    ));
+
+    let mut camera = commands.spawn((
+        Camera3d::default(),
+        Camera {
+            clear_color: ClearColorConfig::Custom(Color::BLACK),
+            ..default()
+        },
+        FreeCamera {
+            walk_speed: 3.0,
+            run_speed: 10.0,
+            ..Default::default()
+        },
+        Transform::from_translation(Vec3::new(-12.515882, 2.7404356, 2.7592697)).with_rotation(
+            Quat::from_xyzw(-0.04211848, -0.62481457, -0.03378625, 0.7789039),
+        ),
+        // Msaa::Off and CameraMainTextureUsages with STORAGE_BINDING are required for Solari
+        CameraMainTextureUsages::default().with(TextureUsages::STORAGE_BINDING),
+        Msaa::Off,
+    ));
+
+    if args.pathtracer == Some(true) {
+        camera.insert(Pathtracer::default());
+    } else {
+        camera.insert(SolariLighting::default());
+    }
+
+    // Using DLSS Ray Reconstruction for denoising (and cheaper rendering via upscaling) is _highly_ recommended when using Solari
+    #[cfg(all(feature = "dlss", not(feature = "force_disable_dlss")))]
+    if dlss_rr_supported.is_some() {
+        camera.insert(Dlss::<DlssRayReconstructionFeature>::default());
+    }
+
+    commands.spawn((
+        ControlText,
+        Text::default(),
+        Node {
+            position_type: PositionType::Absolute,
+            bottom: px(12.0),
+            left: px(12.0),
+            ..default()
+        },
+    ));
+
+    commands.spawn((
+        Node {
+            position_type: PositionType::Absolute,
+            right: px(0.0),
+            padding: px(4.0).all(),
+            border_radius: BorderRadius::bottom_left(px(4.0)),
+            ..default()
+        },
+        BackgroundColor(Color::srgba(0.10, 0.10, 0.10, 0.8)),
+        children![(
+            PerformanceText,
+            Text::default(),
+            TextFont {
+                font_size: FontSize::Px(8.0),
+                ..default()
+            },
+        )],
+    ));
+}
+
+/// Whether the Bistro's local lights are on, and the emissive of every material turned off.
+#[derive(Resource)]
+struct BistroLocalLights {
+    enabled: bool,
+    saved_emissive: HashMap<AssetId<StandardMaterial>, LinearRgba>,
+}
+
+/// The Bistro's normal maps while they're turned off.
+#[derive(Resource, Default)]
+struct BistroNormalMaps {
+    saved: HashMap<AssetId<StandardMaterial>, Handle<Image>>,
+}
+
+/// Turns every material's normal map off and back on.
+fn toggle_bistro_normal_maps(
+    key_input: Res<ButtonInput<KeyCode>>,
+    mut normal_maps: ResMut<BistroNormalMaps>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+) {
+    if !key_input.just_pressed(KeyCode::KeyN) {
+        return;
+    }
+
+    if normal_maps.saved.is_empty() {
+        let ids: Vec<_> = materials
+            .iter()
+            .filter(|(_, material)| material.normal_map_texture.is_some())
+            .map(|(id, _)| id)
+            .collect();
+        for id in ids {
+            let mut material = materials.get_mut(id).unwrap();
+            if let Some(normal_map) = material.normal_map_texture.take() {
+                normal_maps.saved.insert(id, normal_map);
+            }
+        }
+    } else {
+        for (id, normal_map) in normal_maps.saved.drain() {
+            if let Some(mut material) = materials.get_mut(id) {
+                material.normal_map_texture = Some(normal_map);
+            }
+        }
+    }
+}
+
+/// Turns the sun on and off.
+fn toggle_bistro_sun(
+    key_input: Res<ButtonInput<KeyCode>>,
+    mut sun: Query<&mut Visibility, With<DirectionalLight>>,
+) {
+    if key_input.just_pressed(KeyCode::Digit1) {
+        for mut visibility in &mut sun {
+            visibility.toggle_inherited_hidden();
+        }
+    }
+}
+
+/// Turns every light but the sun on and off.
+fn toggle_bistro_local_lights(
+    key_input: Res<ButtonInput<KeyCode>>,
+    mut local_lights: ResMut<BistroLocalLights>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    punctual_lights: Query<Entity, Or<(With<PointLight>, With<SpotLight>, With<RectLight>)>>,
+    mut commands: Commands,
+) {
+    if !key_input.just_pressed(KeyCode::KeyL) {
+        return;
+    }
+    local_lights.enabled = !local_lights.enabled;
+
+    if local_lights.enabled {
+        for (id, emissive) in local_lights.saved_emissive.drain() {
+            if let Some(mut material) = materials.get_mut(id) {
+                material.emissive = emissive;
+            }
+        }
+    } else {
+        let emissive_materials: Vec<_> = materials
+            .iter()
+            .filter(|(_, material)| material.emissive != LinearRgba::BLACK)
+            .map(|(id, material)| (id, material.emissive))
+            .collect();
+        for (id, emissive) in emissive_materials {
+            local_lights.saved_emissive.insert(id, emissive);
+            materials.get_mut(id).unwrap().emissive = LinearRgba::BLACK;
+        }
+    }
+
+    let visibility = if local_lights.enabled {
+        Visibility::Inherited
+    } else {
+        Visibility::Hidden
+    };
+    for entity in &punctual_lights {
+        commands.entity(entity).insert(visibility);
+    }
+}
+
 fn add_raytracing_meshes_on_scene_load(
     scene_ready: On<WorldInstanceReady>,
     children: Query<&Children>,
@@ -394,6 +606,10 @@ fn add_raytracing_meshes_on_scene_load(
     mut commands: Commands,
     args: Res<Args>,
 ) {
+    // Material assets are shared between mesh instances, and the Bistro emissive boost below
+    // multiplies, so it must be applied exactly once per material
+    let mut adjusted_materials = HashSet::new();
+
     for descendant in children.iter_descendants(scene_ready.entity) {
         if let Ok((Mesh3d(mesh_handle), MeshMaterial3d(material_handle), material_name)) =
             mesh_query.get(descendant)
@@ -443,6 +659,27 @@ fn add_raytracing_meshes_on_scene_load(
                 let mut material = materials.get_mut(material_handle).unwrap();
                 material.alpha_mode = AlphaMode::Opaque;
                 material.specular_transmission = 0.0;
+            }
+
+            if args.bistro == Some(true) && adjusted_materials.insert(material_handle.id()) {
+                let mut material = materials.get_mut(material_handle).unwrap();
+
+                // Bistro's emissive factors are authored in the 8-100 range, which as physical
+                // luminance next to FULL_DAYLIGHT is orders of magnitude too dim to read as lights.
+                if material.emissive != LinearRgba::BLACK {
+                    material.emissive *= 2_500.0;
+                }
+
+                match material.alpha_mode {
+                    // Foliage is single sided cards. Rays hit both sides, so rasterize both too.
+                    AlphaMode::Mask(_) => {
+                        material.double_sided = true;
+                        material.cull_mode = None;
+                    }
+                    // Solari doesn't support blended transparency yet
+                    AlphaMode::Blend => material.alpha_mode = AlphaMode::Opaque,
+                    _ => {}
+                }
             }
         }
     }
@@ -578,7 +815,7 @@ fn update_control_text(
 ) {
     text.0.clear();
 
-    if args.many_lights != Some(true) {
+    if args.many_lights != Some(true) && args.bistro != Some(true) {
         if time.is_paused() {
             text.0.push_str("(Space): Resume");
         } else {
@@ -621,6 +858,11 @@ fn update_control_text(
         text.0.push_str("\n(R): Disable ReSTIR");
     } else {
         text.0.push_str("\n(R): Enable ReSTIR");
+    }
+
+    if args.bistro == Some(true) {
+        text.0
+            .push_str("\n(1): Toggle sun\n(L): Toggle local lights\n(N): Toggle normal maps");
     }
 }
 

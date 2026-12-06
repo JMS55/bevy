@@ -1,0 +1,6 @@
+exe/
+bin/
+perf/*.txt
+perf/*.marker
+*.csv
+*.log

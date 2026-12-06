@@ -33,4 +33,21 @@ bash bench_combo2/link.sh bistro 1 6
 bash bench_combo2/link.sh zeroday 1 6
 ```
 
+## v3: fresh-process distributions (the ones to trust)
+
+Groups and links hide a driver effect: the same exe compiles to different register/occupancy states from
+one process to the next (on the 3080, ReSTIR-on initial pass 16 vs 12 warps/SM, ~5-7% apart). One
+process per variant per round, rotated, no hot reload; dist.py reports the median over processes and
+the fast/slow states separately (fast = within 4% of that variant's fastest process).
+
+```
+bash bench_combo2/build_dist.sh                    # 8 builds -> exe/*-d-<variant>.exe
+bash bench_combo2/dist.sh zeroday 1 8 base live 61 61live
+bash bench_combo2/dist.sh bistro 1 8 base live 61 61live
+bash bench_combo2/dist.sh bistro 0 6 base live 61 61live 62 62live 6162 all
+bash bench_combo2/dist.sh zeroday 0 6 base live 61 61live 62 62live 6162 all
+```
+
+Every line should say `exit 0 errors 0 reloads 0`.
+
 Afterwards: `git checkout -- crates`.

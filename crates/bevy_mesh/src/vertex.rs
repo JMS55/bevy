@@ -407,7 +407,7 @@ pub enum VertexAttributeValues {
     Float64x4(Vec<[f64; 4]>),
     /// Three unsigned 10-bit integers and one 2-bit integer, packed into a 32-bit integer (u32). [0, 1023] and [0, 3] converted to float [0, 1] `vec4<f32>` in shaders.
     Unorm10_10_10_2(Vec<u32>),
-    /// Three signed 10-bit integers and one 2-bit integer, packed into a 32-bit integer (i32). [&minus;511, 511] and [-1, 1] converted to float [0, 1] `vec4<f32>` in shaders.
+    /// Three signed 10-bit integers and one 2-bit integer, packed into a 32-bit integer (i32). [&minus;511, 511] and [&minus;1, 1] converted to float [&minus;1, 1] `vec4<f32>` in shaders.
     Snorm10_10_10_2(Vec<i32>),
     /// Four unsigned 8-bit integers (u8) in BGRA. [0, 255] converted to float [0, 1] `vec4<f32>` RGBA in shaders.
     Unorm8x4Bgra(Vec<[u8; 4]>),
@@ -462,7 +462,7 @@ impl VertexAttributeValues {
             VertexFormat::Float64x4 => VertexAttributeValues::Float64x4(Vec::new()),
             VertexFormat::Unorm8x4Bgra => VertexAttributeValues::Unorm8x4Bgra(Vec::new()),
             VertexFormat::Unorm10_10_10_2 => VertexAttributeValues::Unorm10_10_10_2(Vec::new()),
-            VertexFormat::Snorm10_10_10_2 => todo!("Not implemented yet!"),
+            VertexFormat::Snorm10_10_10_2 => VertexAttributeValues::Snorm10_10_10_2(Vec::new()),
         }
     }
 

@@ -224,7 +224,7 @@ pub async fn initialize_renderer(
                 agility_sdk: None,
             },
             vulkan: wgpu::VulkanBackendOptions {
-                swapchain_kind: Default::default(),
+                swapchain_kind: options.vulkan_swapchain_kind,
                 agility_sdk: None,
             },
             noop: wgpu::NoopBackendOptions {

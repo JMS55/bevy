@@ -219,8 +219,6 @@ pub struct Window {
     ///
     /// ## Platform-specific
     /// - iOS / Android / Web: Unsupported.
-    /// - macOS / Linux (Wayland): Requires [`Window::composite_alpha_mode`] to be set to
-    ///   [`CompositeAlphaMode::PreMultiplied`]. The default, `Auto`, is opaque.
     pub transparent: bool,
     /// Get/set whether the window is focused.
     ///
@@ -1307,6 +1305,11 @@ pub enum PresentMode {
 pub enum CompositeAlphaMode {
     /// Chooses either [`Opaque`](CompositeAlphaMode::Opaque) or [`Inherit`](CompositeAlphaMode::Inherit)
     /// automatically, depending on the `alpha_mode` that the current surface can support.
+    ///
+    /// For a [`Window::transparent`] window, chooses the first of
+    /// [`PreMultiplied`](CompositeAlphaMode::PreMultiplied),
+    /// [`PostMultiplied`](CompositeAlphaMode::PostMultiplied) and
+    /// [`Inherit`](CompositeAlphaMode::Inherit) that the surface supports instead.
     #[default]
     Auto = 0,
     /// The alpha channel, if it exists, of the textures is ignored in the

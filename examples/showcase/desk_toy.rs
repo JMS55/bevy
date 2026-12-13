@@ -13,17 +13,12 @@ use bevy::{
     window::{CursorOptions, PrimaryWindow, WindowLevel},
 };
 
-#[cfg(target_os = "macos")]
-use bevy::window::CompositeAlphaMode;
-
 fn main() {
     App::new()
         .add_plugins(DefaultPlugins.set(WindowPlugin {
             primary_window: Some(Window {
                 title: "Bevy Desk Toy".into(),
                 transparent: true,
-                #[cfg(target_os = "macos")]
-                composite_alpha_mode: CompositeAlphaMode::PreMultiplied,
                 ..default()
             }),
             ..default()

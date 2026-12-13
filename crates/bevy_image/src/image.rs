@@ -1617,7 +1617,7 @@ impl Image {
                 _ => None,
             })
             .map(|(dyn_img, is_srgb)| {
-                Self::from_dynamic_inner(dyn_img, is_srgb, false, self.asset_usage)
+                Self::from_dynamic_inner(dyn_img, is_srgb, false, false, self.asset_usage)
             })
     }
 
@@ -1637,6 +1637,7 @@ impl Image {
             supported_compressed_formats,
             is_srgb,
             true,
+            false,
             image_sampler,
             asset_usage,
         )
@@ -1652,6 +1653,7 @@ impl Image {
         supported_compressed_formats: CompressedImageFormats,
         is_srgb: bool,
         expand_grayscale: bool,
+        swizzle_grayscale: bool,
         image_sampler: ImageSampler,
         asset_usage: RenderAssetUsages,
     ) -> Result<Image, TextureError> {
@@ -1690,7 +1692,13 @@ impl Image {
                 reader.set_format(image_crate_format);
                 reader.no_limits();
                 let dyn_img = reader.decode()?;
-                Self::from_dynamic_inner(dyn_img, is_srgb, expand_grayscale, asset_usage)
+                Self::from_dynamic_inner(
+                    dyn_img,
+                    is_srgb,
+                    expand_grayscale,
+                    swizzle_grayscale,
+                    asset_usage,
+                )
             }
         };
         image.sampler = image_sampler;
@@ -2515,6 +2523,13 @@ impl CompressedImageFormats {
 /// the WGPU backend.
 #[derive(Resource)]
 pub struct CompressedImageFormatSupport(pub CompressedImageFormats);
+
+/// Whether the device supports [`wgpu_types::Features::TEXTURE_COMPONENT_SWIZZLE`].
+///
+/// When it does, [`ImageLoader`](crate::ImageLoader) keeps linear grayscale images in
+/// one or two channels and swizzles them to RGB, instead of expanding them to RGBA.
+#[derive(Resource, Clone, Copy, Default)]
+pub struct TextureSwizzleSupport(pub bool);
 
 #[cfg(test)]
 mod test {

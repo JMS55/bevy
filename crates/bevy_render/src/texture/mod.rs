@@ -5,7 +5,10 @@ mod texture_attachment;
 mod texture_cache;
 
 pub use crate::render_resource::DefaultImageSampler;
-use bevy_image::{CompressedImageFormatSupport, CompressedImageFormats, ImageLoader, ImagePlugin};
+use bevy_image::{
+    CompressedImageFormatSupport, CompressedImageFormats, ImageLoader, ImagePlugin,
+    TextureSwizzleSupport,
+};
 pub use fallback_image::*;
 pub use gpu_image::*;
 pub use manual_texture_view::*;
@@ -56,7 +59,15 @@ impl Plugin for TexturePlugin {
                 CompressedImageFormats::NONE
             };
 
-            app.register_asset_loader(ImageLoader::new(supported_compressed_formats));
+            let texture_swizzle_supported = app
+                .world()
+                .get_resource::<TextureSwizzleSupport>()
+                .is_some_and(|support| support.0);
+
+            app.register_asset_loader(
+                ImageLoader::new(supported_compressed_formats)
+                    .with_texture_swizzle(texture_swizzle_supported),
+            );
         }
         let default_sampler = app.get_added_plugins::<ImagePlugin>()[0]
             .default_sampler

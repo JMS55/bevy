@@ -18,6 +18,12 @@ impl CompressedImageSaverUniversal {
         settings: &CompressedImageSaverSettings,
         _asset_path: AssetPath<'_>,
     ) -> Result<ImageLoaderSettings, CompressedImageSaverError> {
+        // A view swizzle rearranges an image's channels when it's sampled, e.g. to show a
+        // single-channel image as gray. The compressor only reads RGBA data and can't store a
+        // swizzle, so write the rearranged channels into the image's data as RGBA.
+        let swizzled = image.with_swizzle_applied();
+        let image: &Image = swizzled.as_ref().unwrap_or(&image);
+
         let is_srgb = image.texture_descriptor.format.has_srgb_suffix();
 
         let compressed_basis_data = {

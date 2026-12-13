@@ -8,11 +8,13 @@ use thiserror::Error;
 
 use super::{CompressedImageFormats, ImageSampler};
 use serde::{Deserialize, Serialize};
+use wgpu_types::TextureComponentSwizzle;
 
 /// Loader for images that can be read by the `image` crate.
 #[derive(Clone, TypePath)]
 pub struct ImageLoader {
     supported_compressed_formats: CompressedImageFormats,
+    texture_swizzle_supported: bool,
 }
 
 impl ImageLoader {
@@ -81,7 +83,17 @@ impl ImageLoader {
     pub fn new(supported_compressed_formats: CompressedImageFormats) -> Self {
         Self {
             supported_compressed_formats,
+            texture_swizzle_supported: false,
         }
+    }
+
+    /// Sets whether the device supports [`wgpu_types::Features::TEXTURE_COMPONENT_SWIZZLE`].
+    ///
+    /// When it does, linear grayscale images that would be expanded to RGBA keep one or two
+    /// channels, and their view swizzles the gray into RGB instead, using less memory.
+    pub fn with_texture_swizzle(mut self, supported: bool) -> Self {
+        self.texture_swizzle_supported = supported;
+        self
     }
 }
 
@@ -160,8 +172,17 @@ pub struct ImageLoaderSettings {
     /// Whether to expand grayscale images to RGBA.
     /// When `false`, grayscale images load as `R8Unorm`, `Rg8Unorm`, `R16Unorm` or `Rg16Unorm`
     /// and `is_srgb` is ignored.
+    /// When `true` and the device supports texture swizzles (see [`TextureSwizzleSupport`](crate::TextureSwizzleSupport)),
+    /// linear (`is_srgb: false`) grayscale images keep those formats, and their view
+    /// swizzles the gray into RGB instead.
     #[serde(default = "default_expand_grayscale")]
     pub expand_grayscale: bool,
+    /// Rearranges the image's channels when it's sampled, e.g. to show a single-channel image as
+    /// gray. Needs [`TextureSwizzleSupport`](crate::TextureSwizzleSupport). Without it, the
+    /// swizzle is written into the data of uncompressed grayscale images, and ignored with a
+    /// warning otherwise.
+    #[serde(default)]
+    pub swizzle: Option<TextureComponentSwizzle>,
 }
 
 fn default_expand_grayscale() -> bool {
@@ -178,6 +199,7 @@ impl Default for ImageLoaderSettings {
             asset_usage: RenderAssetUsages::default(),
             array_layout: None,
             expand_grayscale: true,
+            swizzle: None,
         }
     }
 }
@@ -244,6 +266,7 @@ impl AssetLoader for ImageLoader {
             self.supported_compressed_formats,
             settings.is_srgb,
             expand_grayscale,
+            self.texture_swizzle_supported && settings.texture_format.is_none(),
             settings.sampler.clone(),
             settings.asset_usage,
         )
@@ -254,6 +277,30 @@ impl AssetLoader for ImageLoader {
 
         if let Some(format) = settings.texture_format {
             image.texture_descriptor.format = format;
+        }
+
+        if let Some(swizzle) = settings.swizzle {
+            image
+                .texture_view_descriptor
+                .get_or_insert_with(Default::default)
+                .swizzle = swizzle;
+            if !self.texture_swizzle_supported {
+                if let Some(rgba) = image.with_swizzle_applied() {
+                    image = rgba;
+                } else {
+                    if swizzle != TextureComponentSwizzle::default() {
+                        tracing::warn!(
+                            "{}: the device doesn't support texture swizzles, and {:?} data \
+                            can't be swizzled on the CPU, so the swizzle is ignored",
+                            load_context.path().path().display(),
+                            image.texture_descriptor.format
+                        );
+                    }
+                    if let Some(descriptor) = &mut image.texture_view_descriptor {
+                        descriptor.swizzle = TextureComponentSwizzle::default();
+                    }
+                }
+            }
         }
 
         if let Some(array_layout) = settings.array_layout {

@@ -6,7 +6,7 @@ use crate::{
 };
 use alloc::borrow::Cow;
 use bevy_ecs::world::World;
-use bevy_image::{CompressedImageFormatSupport, CompressedImageFormats};
+use bevy_image::{CompressedImageFormatSupport, CompressedImageFormats, TextureSwizzleSupport};
 use bevy_window::{DisplayHandleResource, RawHandleWrapperHolder};
 
 use wgpu::MemoryBudgetThresholds;
@@ -219,6 +219,11 @@ impl RenderResources {
         main_world.insert_resource(adapter_info.clone());
         main_world.insert_resource(render_adapter.clone());
         main_world.insert_resource(compressed_image_format_support);
+        main_world.insert_resource(TextureSwizzleSupport(
+            device
+                .features()
+                .contains(wgpu::Features::TEXTURE_COMPONENT_SWIZZLE),
+        ));
 
         #[cfg(feature = "raw_vulkan_init")]
         {

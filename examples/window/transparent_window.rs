@@ -5,8 +5,6 @@
 //! for more details.
 
 use bevy::prelude::*;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-use bevy::window::CompositeAlphaMode;
 
 fn main() {
     App::new()
@@ -16,8 +14,6 @@ fn main() {
                 transparent: true,
                 // Disabling window decorations to make it feel more like a widget than a window
                 decorations: false,
-                #[cfg(any(target_os = "macos", target_os = "linux"))]
-                composite_alpha_mode: CompositeAlphaMode::PreMultiplied,
                 ..default()
             }),
             ..default()

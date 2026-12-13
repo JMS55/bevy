@@ -838,13 +838,7 @@ pub fn create_surfaces(
                     .desired_maximum_frame_latency
                     .map(NonZero::<u32>::get)
                     .unwrap_or(DEFAULT_DESIRED_MAXIMUM_FRAME_LATENCY),
-                alpha_mode: match window.alpha_mode {
-                    CompositeAlphaMode::Auto => wgpu::CompositeAlphaMode::Auto,
-                    CompositeAlphaMode::Opaque => wgpu::CompositeAlphaMode::Opaque,
-                    CompositeAlphaMode::PreMultiplied => wgpu::CompositeAlphaMode::PreMultiplied,
-                    CompositeAlphaMode::PostMultiplied => wgpu::CompositeAlphaMode::PostMultiplied,
-                    CompositeAlphaMode::Inherit => wgpu::CompositeAlphaMode::Inherit,
-                },
+                alpha_mode: alpha_mode(&window, &caps),
                 view_formats: Vec::from_iter(texture_view_format),
             };
 
@@ -887,6 +881,29 @@ pub fn create_surfaces(
         }
 
         window.resolved_color_space = Some(data.resolved_color_space);
+    }
+}
+
+fn alpha_mode(
+    window: &ExtractedWindow,
+    caps: &wgpu::SurfaceCapabilities,
+) -> wgpu::CompositeAlphaMode {
+    match window.alpha_mode {
+        // wgpu resolves `Auto` to `Opaque` whenever the surface supports it, which would make
+        // transparent windows opaque, so pick a mode that composites with alpha instead.
+        CompositeAlphaMode::Auto if window.transparent => [
+            wgpu::CompositeAlphaMode::PreMultiplied,
+            wgpu::CompositeAlphaMode::PostMultiplied,
+            wgpu::CompositeAlphaMode::Inherit,
+        ]
+        .into_iter()
+        .find(|mode| caps.alpha_modes.contains(mode))
+        .unwrap_or(wgpu::CompositeAlphaMode::Auto),
+        CompositeAlphaMode::Auto => wgpu::CompositeAlphaMode::Auto,
+        CompositeAlphaMode::Opaque => wgpu::CompositeAlphaMode::Opaque,
+        CompositeAlphaMode::PreMultiplied => wgpu::CompositeAlphaMode::PreMultiplied,
+        CompositeAlphaMode::PostMultiplied => wgpu::CompositeAlphaMode::PostMultiplied,
+        CompositeAlphaMode::Inherit => wgpu::CompositeAlphaMode::Inherit,
     }
 }
 

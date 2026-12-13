@@ -5,7 +5,7 @@ use bevy_reflect::TypePath;
 use image::{write_buffer_with_format, ExtendedColorType};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use wgpu_types::TextureFormat;
+use wgpu_types::{TextureComponentSwizzle, TextureFormat};
 
 use crate::{Image, ImageFormat, ImageFormatSetting, ImageLoader, ImageLoaderSettings};
 
@@ -93,6 +93,15 @@ impl AssetSaver for ImageSaver {
 
         _writer.write_all(&bytes).await?;
 
+        // A view swizzle rearranges an image's channels when it's sampled, e.g. to show a
+        // single-channel image as gray. Image files can't store a swizzle, so pass it to the
+        // loader instead.
+        let swizzle = asset
+            .texture_view_descriptor
+            .as_ref()
+            .map(|descriptor| descriptor.swizzle)
+            .filter(|swizzle| *swizzle != TextureComponentSwizzle::default());
+
         Ok(ImageLoaderSettings {
             format: ImageFormatSetting::Format(format),
             texture_format: None,
@@ -101,6 +110,7 @@ impl AssetSaver for ImageSaver {
             asset_usage: asset.asset_usage,
             array_layout: None,
             expand_grayscale: false,
+            swizzle,
         })
     }
 }
@@ -167,7 +177,7 @@ mod tests {
     use bevy_ecs::world::World;
     use bevy_math::UVec2;
     use bevy_platform::future::block_on;
-    use wgpu_types::TextureFormat;
+    use wgpu_types::{TextureComponentSwizzle, TextureFormat};
 
     use crate::{
         CompressedImageFormats, Image, ImageLoader, ImageSaver, ImageSaverSettings,
@@ -175,6 +185,10 @@ mod tests {
     };
 
     fn create_app() -> (App, Dir) {
+        create_app_with_loader(ImageLoader::new(CompressedImageFormats::empty()))
+    }
+
+    fn create_app_with_loader(loader: ImageLoader) -> (App, Dir) {
         let mut app = App::new();
         let dir = Dir::default();
         let dir_clone_1 = dir.clone();
@@ -201,7 +215,7 @@ mod tests {
             },
         ))
         .init_asset::<Image>()
-        .register_asset_loader(ImageLoader::new(CompressedImageFormats::empty()));
+        .register_asset_loader(loader);
 
         (app, dir)
     }
@@ -379,6 +393,62 @@ mod tests {
             let r8 = images.get(&r8).unwrap();
             assert_eq!(r8.texture_descriptor.format, TextureFormat::R8Unorm);
             assert_eq!(r8.data.as_deref(), Some(&[10, 20, 30, 40][..]));
+        }
+
+        #[test]
+        fn roundtrip_swizzled_grayscale_png() {
+            let (mut app, dir) = create_app_with_loader(
+                ImageLoader::new(CompressedImageFormats::empty()).with_texture_swizzle(true),
+            );
+            let asset_server = app.world().resource::<AssetServer>().clone();
+
+            let mut png = Vec::new();
+            image::DynamicImage::ImageLuma8(
+                image::GrayImage::from_raw(2, 2, vec![10, 20, 30, 40]).unwrap(),
+            )
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+            dir.insert_asset(Path::new("gray.png"), png);
+
+            let gray = asset_server
+                .load_builder()
+                .with_settings(|s: &mut crate::ImageLoaderSettings| s.is_srgb = false)
+                .load::<Image>("gray.png");
+            run_app_until(&mut app, |_| asset_server.is_loaded(&gray).then_some(()));
+            let gray = app
+                .world()
+                .resource::<Assets<Image>>()
+                .get(&gray)
+                .unwrap()
+                .clone();
+            let swizzle = gray.texture_view_descriptor.as_ref().unwrap().swizzle;
+            assert_eq!(gray.texture_descriptor.format, TextureFormat::R8Unorm);
+            assert_ne!(swizzle, TextureComponentSwizzle::default());
+
+            {
+                let asset_server = asset_server.clone();
+                block_on(async move {
+                    save_using_saver(
+                        asset_server,
+                        &ImageSaver,
+                        &AssetPath::from("saved.png"),
+                        SavedAsset::from_asset(&gray),
+                        &ImageSaverSettings::default(),
+                    )
+                    .await
+                })
+                .unwrap();
+            }
+
+            let saved = asset_server.load::<Image>("saved.png");
+            run_app_until(&mut app, |_| asset_server.is_loaded(&saved).then_some(()));
+            let saved = app.world().resource::<Assets<Image>>().get(&saved).unwrap();
+            assert_eq!(saved.texture_descriptor.format, TextureFormat::R8Unorm);
+            assert_eq!(saved.data.as_deref(), Some(&[10, 20, 30, 40][..]));
+            assert_eq!(
+                saved.texture_view_descriptor.as_ref().unwrap().swizzle,
+                swizzle
+            );
         }
     }
 }

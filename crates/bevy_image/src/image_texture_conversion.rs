@@ -2,7 +2,10 @@ use crate::{Image, TextureFormatPixelInfo};
 use bevy_asset::RenderAssetUsages;
 use image::{DynamicImage, ImageBuffer};
 use thiserror::Error;
-use wgpu_types::{Extent3d, TextureDimension, TextureFormat};
+use wgpu_types::{
+    ComponentSwizzle, Extent3d, TextureComponentSwizzle, TextureDimension, TextureFormat,
+    TextureViewDescriptor,
+};
 
 impl Image {
     /// Converts a [`DynamicImage`] to an [`Image`].
@@ -13,16 +16,33 @@ impl Image {
         is_srgb: bool,
         asset_usage: RenderAssetUsages,
     ) -> Image {
-        Self::from_dynamic_inner(dyn_img, is_srgb, true, asset_usage)
+        Self::from_dynamic_inner(dyn_img, is_srgb, true, false, asset_usage)
     }
 
     pub(crate) fn from_dynamic_inner(
         dyn_img: DynamicImage,
         is_srgb: bool,
         expand_grayscale: bool,
+        swizzle_grayscale: bool,
         asset_usage: RenderAssetUsages,
     ) -> Image {
         use bytemuck::cast_slice;
+
+        let grayscale_swizzle = if expand_grayscale && swizzle_grayscale && !is_srgb {
+            match dyn_img {
+                DynamicImage::ImageLuma8(_) | DynamicImage::ImageLuma16(_) => {
+                    Some(gray_to_rgb_swizzle(ComponentSwizzle::One))
+                }
+                DynamicImage::ImageLumaA8(_) | DynamicImage::ImageLumaA16(_) => {
+                    Some(gray_to_rgb_swizzle(ComponentSwizzle::G))
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let expand_grayscale = expand_grayscale && grayscale_swizzle.is_none();
+
         let dyn_img = match dyn_img {
             DynamicImage::ImageLuma8(_) | DynamicImage::ImageLumaA8(_) if expand_grayscale => {
                 DynamicImage::ImageRgba8(dyn_img.into_rgba8())
@@ -153,7 +173,7 @@ impl Image {
             }
         }
 
-        Image::new(
+        let mut image = Image::new(
             Extent3d {
                 width,
                 height,
@@ -163,9 +183,83 @@ impl Image {
             data,
             format,
             asset_usage,
-        )
+        );
+        if let Some(swizzle) = grayscale_swizzle {
+            image.texture_view_descriptor = Some(TextureViewDescriptor {
+                swizzle,
+                ..Default::default()
+            });
+        }
+        image
     }
 
+    /// Returns a copy of this image converted to RGBA, with its view's swizzle applied to the
+    /// data. This undoes loading a grayscale image with a swizzle, giving the RGBA image that
+    /// loading without swizzle support produces.
+    ///
+    /// Returns `None` if the view has no swizzle, or the format is not `R8Unorm`, `Rg8Unorm`,
+    /// `R16Unorm` or `Rg16Unorm`.
+    pub fn with_swizzle_applied(&self) -> Option<Image> {
+        let view = self.texture_view_descriptor.as_ref()?;
+        if view.swizzle == TextureComponentSwizzle::default() {
+            return None;
+        }
+        let (channels, channel_size, rgba_format) = match self.texture_descriptor.format {
+            TextureFormat::R8Unorm => (1, 1, TextureFormat::Rgba8Unorm),
+            TextureFormat::Rg8Unorm => (2, 1, TextureFormat::Rgba8Unorm),
+            TextureFormat::R16Unorm => (1, 2, TextureFormat::Rgba16Unorm),
+            TextureFormat::Rg16Unorm => (2, 2, TextureFormat::Rgba16Unorm),
+            _ => return None,
+        };
+        let data = self.data.as_ref()?;
+        let zero = [0u8; 2];
+        let one = [0xFFu8; 2];
+        let swizzle = [
+            view.swizzle.r,
+            view.swizzle.g,
+            view.swizzle.b,
+            view.swizzle.a,
+        ];
+        let mut rgba = Vec::with_capacity(data.len() / channels * 4);
+        for pixel in data.chunks_exact(channels * channel_size) {
+            for source in swizzle {
+                let value = match source {
+                    ComponentSwizzle::R => Some(0),
+                    ComponentSwizzle::G => Some(1),
+                    ComponentSwizzle::B => Some(2),
+                    _ => None,
+                }
+                .filter(|&channel| channel < channels)
+                .map(|channel| &pixel[channel * channel_size..][..channel_size])
+                .unwrap_or(match source {
+                    // Missing alpha reads as one, missing color channels read as zero.
+                    ComponentSwizzle::A | ComponentSwizzle::One => &one[..channel_size],
+                    _ => &zero[..channel_size],
+                });
+                rgba.extend_from_slice(value);
+            }
+        }
+        let mut image = self.clone();
+        image.texture_descriptor.format = rgba_format;
+        image.data = Some(rgba);
+        if let Some(view) = &mut image.texture_view_descriptor {
+            view.swizzle = TextureComponentSwizzle::default();
+        }
+        Some(image)
+    }
+}
+
+/// Maps a gray channel to RGB, and `alpha` to alpha.
+fn gray_to_rgb_swizzle(alpha: ComponentSwizzle) -> TextureComponentSwizzle {
+    TextureComponentSwizzle {
+        r: ComponentSwizzle::R,
+        g: ComponentSwizzle::R,
+        b: ComponentSwizzle::R,
+        a: alpha,
+    }
+}
+
+impl Image {
     /// Convert a [`Image`] to a [`DynamicImage`]. Useful for editing image
     /// data. Not all [`TextureFormat`] are covered, therefore it will return an
     /// error if the format is unsupported. Supported formats are:
@@ -333,6 +427,49 @@ mod test {
     }
 
     #[test]
+    fn grayscale_swizzled() {
+        let usage = RenderAssetUsages::RENDER_WORLD;
+        let cases = [
+            (
+                DynamicImage::ImageLuma8(ImageBuffer::from_raw(1, 1, vec![77]).unwrap()),
+                TextureFormat::R8Unorm,
+            ),
+            (
+                DynamicImage::ImageLumaA8(ImageBuffer::from_raw(1, 1, vec![100, 50]).unwrap()),
+                TextureFormat::Rg8Unorm,
+            ),
+            (
+                DynamicImage::ImageLuma16(ImageBuffer::from_raw(1, 1, vec![1000u16]).unwrap()),
+                TextureFormat::R16Unorm,
+            ),
+            (
+                DynamicImage::ImageLumaA16(
+                    ImageBuffer::from_raw(1, 1, vec![1000u16, 2000]).unwrap(),
+                ),
+                TextureFormat::Rg16Unorm,
+            ),
+        ];
+        for (dyn_img, format) in cases {
+            let swizzled = Image::from_dynamic_inner(dyn_img.clone(), false, true, true, usage);
+            assert_eq!(swizzled.texture_descriptor.format, format);
+
+            // Baking the swizzle gives the same data as expanding on load.
+            let expanded = Image::from_dynamic_inner(dyn_img.clone(), false, true, false, usage);
+            let baked = swizzled.with_swizzle_applied().unwrap();
+            assert_eq!(
+                baked.texture_descriptor.format,
+                expanded.texture_descriptor.format
+            );
+            assert_eq!(baked.data, expanded.data);
+
+            // There are no sRGB one- and two-channel formats, so sRGB images are expanded.
+            let srgb = Image::from_dynamic_inner(dyn_img, true, true, true, usage);
+            assert!(srgb.texture_view_descriptor.is_none());
+            assert_eq!(srgb.texture_descriptor.format.components(), 4);
+        }
+    }
+
+    #[test]
     fn grayscale_unexpanded() {
         let usage = RenderAssetUsages::RENDER_WORLD;
         let cases = [
@@ -360,7 +497,7 @@ mod test {
             ),
         ];
         for (dyn_img, format, data) in cases {
-            let image = Image::from_dynamic_inner(dyn_img, true, false, usage);
+            let image = Image::from_dynamic_inner(dyn_img, true, false, false, usage);
             assert_eq!(image.texture_descriptor.format, format);
             assert_eq!(image.data, Some(data));
         }

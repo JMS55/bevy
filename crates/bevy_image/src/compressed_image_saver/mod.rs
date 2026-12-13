@@ -71,6 +71,9 @@ use wgpu_types::TextureFormat;
 ///
 /// 8-bit grayscale images load as RGBA by default and compress to BC7.
 /// Set `expand_grayscale: false` in the image's `.meta` file to get BC4 or BC5.
+/// Linear grayscale images loaded with a view swizzle (see [`TextureSwizzleSupport`](crate::TextureSwizzleSupport))
+/// also compress to BC4 or BC5, and the swizzle is passed to the loader in the output's settings.
+/// The `compressed_image_saver_universal` backend always outputs RGBA.
 ///
 /// Depth, stencil, and video formats (`NV12`, `P010`) are not supported and will return
 /// [`CompressedImageSaverError::UnsupportedFormat`].

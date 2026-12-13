@@ -3,8 +3,8 @@ use bevy_asset::RenderAssetUsages;
 use core::fmt::Debug;
 use serde::{Deserialize, Serialize};
 use wgpu_types::{
-    TextureAspect, TextureDataOrder, TextureDescriptor, TextureFormat, TextureUsages,
-    TextureViewDescriptor, TextureViewDimension,
+    TextureAspect, TextureComponentSwizzle, TextureDataOrder, TextureDescriptor, TextureFormat,
+    TextureUsages, TextureViewDescriptor, TextureViewDimension,
 };
 
 /// A version of [`Image`] suitable for serializing for short-term transfer.
@@ -42,6 +42,8 @@ struct SerializedTextureViewDescriptor {
     mip_level_count: Option<u32>,
     base_array_layer: u32,
     array_layer_count: Option<u32>,
+    #[serde(default)]
+    swizzle: TextureComponentSwizzle,
 }
 
 impl SerializedTextureViewDescriptor {
@@ -57,6 +59,7 @@ impl SerializedTextureViewDescriptor {
             mip_level_count: descriptor.mip_level_count,
             base_array_layer: descriptor.base_array_layer,
             array_layer_count: descriptor.array_layer_count,
+            swizzle: descriptor.swizzle,
         }
     }
 
@@ -72,7 +75,7 @@ impl SerializedTextureViewDescriptor {
             mip_level_count: self.mip_level_count,
             base_array_layer: self.base_array_layer,
             array_layer_count: self.array_layer_count,
-            swizzle: Default::default(),
+            swizzle: self.swizzle,
         }
     }
 }

@@ -9,6 +9,7 @@ use super::{
     CompressedImageSaverError, CompressedImageSaverSettings,
 };
 use crate::{Image, ImageFormat, ImageFormatSetting, ImageLoaderSettings};
+use wgpu_types::TextureComponentSwizzle;
 
 #[derive(Default)]
 pub struct CompressedImageSaverCtt;
@@ -112,9 +113,19 @@ impl CompressedImageSaverCtt {
 
         writer.write_all(compressed_bytes).await?;
 
+        // A view swizzle rearranges an image's channels when it's sampled, e.g. to show a
+        // single-channel image as gray. KTX2 files can't store a swizzle, so pass it to the
+        // loader instead.
+        let swizzle = image
+            .texture_view_descriptor
+            .as_ref()
+            .map(|descriptor| descriptor.swizzle)
+            .filter(|swizzle| *swizzle != TextureComponentSwizzle::default());
+
         Ok(ImageLoaderSettings {
             format: ImageFormatSetting::Format(ImageFormat::Ktx2),
             is_srgb,
+            swizzle,
             sampler: image.sampler.clone(),
             asset_usage: image.asset_usage,
             ..Default::default()

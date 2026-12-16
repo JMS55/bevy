@@ -234,8 +234,8 @@ fn light_grid_cell_size(lod: u32) -> f32 {
 /// in the low 16 bits and the cumulative units of probability up to and including this light in
 /// the high 16 bits. A light's probability is its own units over `cell.total`.
 ///
-/// Sorted by light id, the cumulative units also increase, so the same list is binary searched by
-/// units to sample a light, and by light id to find a light's pdf.
+/// The same list supports sampling by cumulative units and looking up a probability by
+/// light id, since both increase together.
 fn cell_entry(cell: LightGridCell, i: u32) -> u32 {
     return light_grid.pool[cell.offset + i];
 }
@@ -269,36 +269,57 @@ fn cell_list_size(count: u32) -> u32 {
     return count + (count + 1u) / 2u;
 }
 
-/// Picks a light from a cell's list with the list's probabilities. `rand_units` is uniform in
-/// `[0, cell.total)`.
-fn sample_cell_light(cell: LightGridCell, rand_units: u32) -> CellLightSample {
-    // The first entry whose cumulative units exceed `rand_units`
-    var i = cell_guide(cell, rand_units * cell.count / cell.total);
-    while i < cell.count - 1u && (cell_entry(cell, i) >> 16u) <= rand_units {
-        i += 1u;
-    }
-    return CellLightSample(cell_light_id(cell, i), f32(cell_entry_units(cell, i)) / f32(cell.total));
+/// Maps a random u32 into [0, count) without integer division. Take the high word of
+/// bits * count, forming the 64-bit product in base 2^16. The two middle products
+/// are accumulated separately so neither sum overflows a u32.
+fn scale_random(bits: u32, count: u32) -> u32 {
+    let lo = bits & 0xFFFFu;
+    let hi = bits >> 16u;
+    let count_lo = count & 0xFFFFu;
+    let count_hi = count >> 16u;
+    let mid = hi * count_lo + ((lo * count_lo) >> 16u);
+    let carry = ((mid & 0xFFFFu) + lo * count_hi) >> 16u;
+    return hi * count_hi + (mid >> 16u) + carry;
 }
 
-/// The index of the first entry of a cell's list whose light id is not below `light_id`.
-fn cell_lower_bound(cell: LightGridCell, light_id: u32) -> u32 {
-    var low = 0u;
-    var high = cell.count;
-    while low < high {
-        let middle = (low + high) >> 1u;
-        if cell_light_id(cell, middle) < light_id {
-            low = middle + 1u;
-        } else {
-            high = middle;
+/// Picks a light from a nonempty cell's list with the list's probabilities.
+fn sample_cell_light(cell: LightGridCell, bits: u32) -> CellLightSample {
+    // Scale the same draw into both domains independently. For u = bits / 2^32,
+    // floor(u * count) * total / count <= u * total, so the guide cannot skip the winner.
+    let rand_units = scale_random(bits, cell.total);
+    var i = cell_guide(cell, scale_random(bits, cell.count));
+
+    // Read a pair of consecutive CDF entries at a time. Keep the previous endpoint
+    // so the winner's mass needs no further loads. Repeat the last entry for an odd tail.
+    var start = select(0u, cell_entry(cell, max(i, 1u) - 1u) >> 16u, i != 0u);
+    var entry = 0u;
+    loop {
+        let a = cell_entry(cell, i);
+        let b = cell_entry(cell, min(i + 1u, cell.count - 1u));
+        if (b >> 16u) > rand_units || i + 2u >= cell.count {
+            let first = (a >> 16u) > rand_units;
+            entry = select(b, a, first);
+            start = select(a >> 16u, start, first);
+            break;
         }
+        start = b >> 16u;
+        i += 2u;
     }
-    return low;
+    return CellLightSample(entry & 0xFFFFu, f32((entry >> 16u) - start) / f32(cell.total));
 }
 
 /// The probability that `sample_cell_light` picks `light_id`.
 fn cell_light_pdf(cell: LightGridCell, light_id: u32) -> f32 {
-    let i = cell_lower_bound(cell, light_id);
-    if i >= cell.count { return 0.0; }
+    if cell.count == 0u { return 0.0; }
+    // Keep the same search width on both sides of the pivot. Threads searching
+    // the same list finish together, even when the count is a power of two.
+    var i = 0u;
+    var size = cell.count;
+    while size > 1u {
+        let half_size = size >> 1u;
+        i = select(i, i + half_size, cell_light_id(cell, i + half_size - 1u) < light_id);
+        size -= half_size;
+    }
     if cell_light_id(cell, i) != light_id { return 0.0; }
     return f32(cell_entry_units(cell, i)) / f32(cell.total);
 }

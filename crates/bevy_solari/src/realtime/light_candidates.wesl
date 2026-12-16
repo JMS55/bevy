@@ -15,9 +15,9 @@
 //! and gives directional lights that share of the candidates (clamped so both keep some), see
 //! `light_candidate_split`.
 
-import bevy_pbr::render::utils::{rand_f, rand_range_u};
+import bevy_pbr::render::utils::{rand_f, rand_range_u, rand_u};
 import package::realtime::bindings::{constants, directional_light_count, light_grid, light_tile_resolved_samples, light_tile_samples, local_light_count, view};
-import package::realtime::light_grid::{cell_light_pdf, sample_cell_light, LightGridCell};
+import package::realtime::light_grid::{cell_light_pdf, sample_cell_light, scale_random, LightGridCell};
 import package::realtime::presample_light_tiles::unpack_resolved_light_sample;
 import package::scene::sampling::{generate_light_sample, LightSample, NULL_LIGHT_ID, ResolvedLightSample};
 
@@ -161,10 +161,10 @@ fn generate_light_candidate(i: u32, split: LightCandidateSplit, cell: LightGridC
 
     if i < split.directional + split.cell {
         // A presampled point on a light picked from the cell's list, see `PerLightSamples`
-        let cell_sample = sample_cell_light(cell, rand_range_u(cell.total, rng));
+        let cell_sample = sample_cell_light(cell, rand_u(rng));
         let slot = light_grid.light_slots[cell_sample.light_id];
         let offset = light_grid.point_offsets[slot];
-        let light_point = offset + rand_range_u(light_grid.point_offsets[slot + 1u] - offset, rng);
+        let light_point = offset + scale_random(rand_u(rng), light_grid.point_offsets[slot + 1u] - offset);
         var resolved_light_sample = unpack_resolved_light_sample(light_grid.per_light_samples.resolved_light_samples[light_point], view.exposure);
         resolved_light_sample.inverse_pdf /= split.global_weight / f32(local_light_count()) + split.cell_weight * cell_sample.pdf;
         return LightCandidate(LightSample(cell_sample.light_id << 16u, 0u), PER_LIGHT_POINT_SLOT | light_point, resolved_light_sample);

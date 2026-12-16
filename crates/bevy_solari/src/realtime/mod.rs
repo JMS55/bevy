@@ -272,9 +272,9 @@ pub struct SolariLighting {
     ///
     /// These are what find lights left out of a cell, and the lights of cells that have no list.
     ///
-    /// Defaults to 0.5: dense clusters of lights (particle effects) find more lights than a cell's
-    /// list holds, and only these candidates find the rest (in a city with fire and spark lights,
-    /// noise x0.7 vs 0.25), at the price of some noise where lists hold every light that matters.
+    /// Defaults to 0.25, leaving six of eight local candidates for the cell when it has a list.
+    /// In dense clusters of lights (such as fire and sparks), the list can miss many important
+    /// lights. Increasing this fraction to 0.5 can reduce noise in those scenes.
     pub light_grid_global_candidate_fraction: f32,
 
     /// The most lights a light grid cell's list holds, at most 4096.
@@ -362,7 +362,7 @@ impl Default for SolariLighting {
             light_grid_base_cell_size: 1.0,
             light_grid_position_lod_scale: 15.0,
             light_grid_contribution_threshold: 1e-2,
-            light_grid_global_candidate_fraction: 0.5,
+            light_grid_global_candidate_fraction: 0.25,
             light_grid_max_lights_per_cell: 64,
             light_grid_weight_ratio_cap: 64.0,
             light_grid_rebuild_interval: 4,

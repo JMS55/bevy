@@ -352,7 +352,7 @@ impl Default for SolariLighting {
             secondary_local_light_samples: 4,
             max_bounces: 3,
             world_cache_max_temporal_samples: 32.0,
-            world_cache_local_light_sample_count: 32,
+            world_cache_local_light_sample_count: 8,
             world_cache_max_gi_ray_distance: 50.0,
             world_cache_cell_updates_soft_target: 40000,
             world_cache_position_base_cell_size: 0.15,

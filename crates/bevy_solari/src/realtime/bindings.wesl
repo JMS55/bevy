@@ -141,6 +141,9 @@ struct WorldCache {
     b: array<u32, 1024u>,
     active_cell_indices: array<u32, constants::WORLD_CACHE_SIZE>,
     active_cells_count: u32,
+    // These fit in the existing buffer's trailing 16-byte alignment padding.
+    next_update_key: u32,
+    first_update_slot: u32,
 }
 
 /// Keep in sync with the light grid layout constants in `prepare.rs`.

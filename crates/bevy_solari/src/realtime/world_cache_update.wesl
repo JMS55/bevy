@@ -1,3 +1,4 @@
+import constants::WORLD_CACHE_SIZE;
 import bevy_core_pipeline::tonemapping::tonemapping_luminance as luminance;
 import bevy_pbr::render::utils::{rand_f, rand_range_u, sample_cosine_hemisphere};
 import bevy_render::maths::PI;
@@ -20,15 +21,27 @@ const WORLD_CACHE_RAY_FLAG = RAY_FLAG_FORCE_OPAQUE;
 @if(!WORLD_CACHE_FORCE_OPAQUE)
 const WORLD_CACHE_RAY_FLAG = RAY_FLAG_NONE;
 
+// Walk the compacted list in hash order instead of randomly rejecting lanes.
+// The first slot may equal count when there are no live keys after the cursor.
+// At most one wrap is necessary because we dispatch no more than count updates.
+fn update_slot(i: u32, count: u32, budget: u32) -> u32 {
+    if count <= budget { return i; }
+    let slot = world_cache.first_update_slot + i;
+    return select(slot, slot - count, slot >= count);
+}
+
 @compute @workgroup_size(64, 1, 1)
 fn sample_di(@builtin(workgroup_id) workgroup_id: vec3<u32>, @builtin(global_invocation_id) active_cell_id: vec3<u32>) {
-    if active_cell_id.x >= world_cache.active_cells_count { return; }
+    let count = world_cache.active_cells_count;
+    let budget = min(count, constants.world_cache_cell_updates_soft_target);
+    if active_cell_id.x >= budget { return; }
 
-    let cell_index = world_cache.active_cell_indices[active_cell_id.x];
+    let cell_index = world_cache.active_cell_indices[update_slot(active_cell_id.x, count, budget)];
     let geometry_data = world_cache.geometry_data[cell_index];
     var rng = cell_index + constants.frame_rng;
 
-    if rand_f(&rng) >= f32(constants.world_cache_cell_updates_soft_target) / f32(world_cache.active_cells_count) { return; }
+    // Keep the original stream following the former rejection draw.
+    _ = rand_f(&rng);
 
     let new_radiance = sample_random_light_ris(geometry_data.world_position, geometry_data.world_normal, workgroup_id.xy, &rng);
 
@@ -37,13 +50,16 @@ fn sample_di(@builtin(workgroup_id) workgroup_id: vec3<u32>, @builtin(global_inv
 
 @compute @workgroup_size(64, 1, 1)
 fn sample_gi(@builtin(workgroup_id) workgroup_id: vec3<u32>, @builtin(global_invocation_id) active_cell_id: vec3<u32>) {
-    if active_cell_id.x >= world_cache.active_cells_count { return; }
+    let count = world_cache.active_cells_count;
+    let budget = min(count, constants.world_cache_cell_updates_soft_target);
+    if active_cell_id.x >= budget { return; }
 
-    let cell_index = world_cache.active_cell_indices[active_cell_id.x];
+    let cell_index = world_cache.active_cell_indices[update_slot(active_cell_id.x, count, budget)];
     let geometry_data = world_cache.geometry_data[cell_index];
     var rng = cell_index + constants.frame_rng;
 
-    if rand_f(&rng) >= f32(constants.world_cache_cell_updates_soft_target) / f32(world_cache.active_cells_count) { return; }
+    // Keep the original stream following the former rejection draw.
+    _ = rand_f(&rng);
 
     let ray_direction = sample_cosine_hemisphere(geometry_data.world_normal, &rng);
     let ray = trace_ray(geometry_data.world_position + (geometry_data.world_normal * RAY_T_MIN), ray_direction, RAY_T_MIN, constants.world_cache_max_gi_ray_distance, WORLD_CACHE_RAY_FLAG);
@@ -62,12 +78,16 @@ fn sample_gi(@builtin(workgroup_id) workgroup_id: vec3<u32>, @builtin(global_inv
 
 @compute @workgroup_size(64, 1, 1)
 fn blend_new_samples(@builtin(global_invocation_id) active_cell_id: vec3<u32>) {
-    if active_cell_id.x >= world_cache.active_cells_count { return; }
+    let count = world_cache.active_cells_count;
+    let budget = min(count, constants.world_cache_cell_updates_soft_target);
+    if active_cell_id.x >= budget { return; }
 
-    let cell_index = world_cache.active_cell_indices[active_cell_id.x];
-    var rng = cell_index + constants.frame_rng;
-
-    if rand_f(&rng) >= f32(constants.world_cache_cell_updates_soft_target) / f32(world_cache.active_cells_count) { return; }
+    let cell_index = world_cache.active_cell_indices[update_slot(active_cell_id.x, count, budget)];
+    // Only the last update advances the cursor. Remember the hash key rather
+    // than the compacted index, which can change as cells enter and leave.
+    if active_cell_id.x + 1u == budget {
+        world_cache.next_update_key = select((cell_index + 1u) % u32(WORLD_CACHE_SIZE), 0u, count == budget);
+    }
 
     let old_radiance = world_cache.radiance[cell_index];
     let new_radiance = world_cache.active_cells_new_radiance[active_cell_id.x];

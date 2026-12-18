@@ -1,20 +1,52 @@
 import bevy_core_pipeline::tonemapping::tonemapping_luminance as luminance;
-import bevy_pbr::render::utils::{rand_f, rand_range_u};
+import bevy_pbr::render::utils::{rand_f, rand_range_u, rand_u};
 import bevy_render::maths::PI;
 import bevy_render::utils::octahedral_encode;
 import package::scene::brdf::{brdf_eval_context, brdf_pdf, BrdfEvalContext, evaluate_and_sample_brdf, evaluate_brdf, evaluate_brdf_with_context, EvaluateAndSampleBrdfResult, F_AB};
 import package::realtime::light_candidates::{candidate_light_sample, generate_directional_light_candidate, generate_local_light_candidate, light_candidate_split, local_light_candidate, LightCandidate, NO_LIGHT_TILE_SLOT};
-import package::realtime::bindings::{empty_reservoir, Reservoir, constants, depth_buffer, gbuffer, view};
+import package::realtime::bindings::{load_motion_vector, empty_reservoir, Reservoir, constants, depth_buffer, gbuffer, view};
 import package::realtime::gbuffer_utils::{gpixel_resolve, ResolvedGPixel};
-import package::scene::sampling::{area_to_solid_angle_pdf, calculate_resolved_light_contribution, emissive_light_area_pdf, isinf, local_light_count, LightSample, NULL_LIGHT_ID, ResolvedLightSample, power_heuristic, trace_visibility, sample_environment_map_light};
+import package::scene::sampling::{aperture_sample, area_to_solid_angle_pdf, calculate_resolved_light_contribution, emissive_light_area_pdf, isinf, local_light_count, LightSample, NULL_LIGHT_ID, ResolvedLightSample, power_heuristic, trace_visibility, sample_environment_map_light};
 import package::scene::bindings::{MIRROR_ROUGHNESS_THRESHOLD, RAY_T_MAX, RAY_T_MIN, resolve_ray_hit_full, ResolvedMaterial, ResolvedRayHitFull, trace_ray};
 import package::realtime::world_cache_query::{get_cell_size, query_world_cache, WORLD_CACHE_CELL_LIFETIME};
 import package::scene::ray_cone::{RayCone, ray_cone_apply_curvature, ray_cone_apply_roughness, ray_cone_from_camera, ray_cone_propagate};
 
 @if(DLSS_RR_GUIDE_BUFFERS)
-import package::realtime::resolve_dlss_rr_textures::{is_delta_mirror, primary_surface_glossy, psr_bounce_reflectance, psr_chain_mirror, psr_environment_miss, psr_init, replace_primary_surface};
+import package::realtime::resolve_dlss_rr_textures::{reflector_curvature, specular_fraction, is_delta_mirror, primary_surface_glossy, psr_bounce_reflectance, psr_chain_mirror, psr_environment_miss, psr_init, replace_primary_surface};
+
+import constants::WORLD_CACHE_SIZE;
 
 enable wgpu_ray_query;
+
+var<private> primary_direct: vec3<f32>;
+var<private> aperture_weight: f32;
+
+// During motion, distribute a randomized spiral of directions over a 2x2
+// pixel tile. At rest use a per-pixel low-discrepancy sequence instead.
+@if(DLSS_RR_GUIDE_BUFFERS && !RESTIR)
+fn reflection_sample(pixel: vec2<u32>, seed: u32) -> vec2<f32> {
+    let offset = pixel & vec2u(1u);
+    let index = offset.x + 2u * offset.y;
+    let tile = seed - offset.x - offset.y * u32(view.main_pass_viewport.z);
+    let velocity = load_motion_vector(pixel) * view.main_pass_viewport.zw;
+    var sample_uv: vec2<f32>;
+    if dot(velocity, velocity) < 0.0036 {
+        var state = (tile - constants.frame_rng) ^ 0x872b35a9u;
+        let shift = rand_u(&state);
+        // R2 increments with the 5782582 frame stride in prepare.rs.
+        let a = shift + index * 0x9e3779b9u + constants.frame_rng * 0x4674bbbcu;
+        let b = index * 0x50000000u + ((shift << 16u) | (shift >> 16u)) + constants.frame_rng * 0x4dd6d996u;
+        sample_uv = vec2f(vec2u(a, b) >> vec2u(16u)) / 65536.0;
+    } else {
+        var state = tile ^ 0xab3d1029u;
+        let bits = rand_u(&state);
+        let rank = f32((index * 3u + (bits >> 24u)) & 3u);
+        let phase = f32(bits & 65535u) / 65536.0;
+        let shift = f32((bits >> 16u) & 255u) / 256.0;
+        sample_uv = vec2(fract(phase + rank * 0.61803399), (rank + shift) / 4.0);
+    }
+    return sample_uv;
+}
 
 const RECONNECTION_FOOTPRINT_KAPPA = 0.02;
 const RECONNECTION_ROUGHNESS_MIN = 0.6;
@@ -82,6 +114,40 @@ fn new_path_state(world_position: vec3<f32>, world_normal: vec3<f32>, wo: vec3<f
 
 fn generate_initial_path(world_position: vec3<f32>, world_normal: vec3<f32>, material: ResolvedMaterial, workgroup_id: vec2<u32>, pixel_id: vec2<u32>, rng: ptr<function, u32>) -> InitialSamplingResult {
     let wo = normalize(view.world_position - world_position);
+    @if(DLSS_RR_GUIDE_BUFFERS && !RESTIR) {
+        let size = vec2u(view.main_pass_viewport.zw);
+        let r = material.perceptual_roughness;
+        if size.x * size.y <= WORLD_CACHE_SIZE && material.roughness > MIRROR_ROUGHNESS_THRESHOLD && r < 0.365 {
+            let focal = abs(view.clip_from_view[1][1]) * f32(size.y);
+            let nv = max(0.0001, dot(world_normal, wo));
+            let spec = specular_fraction(material, F_AB(r, nv));
+            let bend = reflector_curvature(pixel_id, world_normal);
+            let width = material.roughness / (1.0 / focal + bend);
+            let strength = smoothstep(3.0, 12.0, width) * smoothstep(0.35, 0.70, spec);
+            // Reduce history reuse near the cutoff where adjacent pixels have
+            // different roughness. Keep the full filter on polished surfaces.
+            if r <= 0.25 {
+                var influence = 1.0;
+                if r > 0.164 {
+                    let limit = vec2u(size) - 1u;
+                    let across = unpack4x8unorm(textureLoad(gbuffer, min(pixel_id + vec2u(2u, 0u), limit), 0).r).a;
+                    let down = unpack4x8unorm(textureLoad(gbuffer, min(pixel_id + vec2u(0u, 2u), limit), 0).r).a;
+                    let spread = max(abs(across - r),abs(down - r));
+                    let consistency = 1.0 - smoothstep(0.0, 0.016, spread);
+                    influence = mix(1.0, 0.9 * consistency, smoothstep(0.164, 0.25, r));
+                }
+                aperture_weight = strength * influence;
+            }
+            // Taper the ray contraction separately. A sudden change of the
+            // sampled lobe can leave seams in textures crossing the cutoff.
+            let flatness = smoothstep(0.05, 0.13, r) * (1.0 - smoothstep(0.25, 0.365, r));
+            let core = flatness * smoothstep(0.32, 0.70, spec) * (1.0 - smoothstep(0.0005, 0.012, bend));
+            if core > 0.0 || aperture_weight > 0.0 {
+                let uv = reflection_sample(pixel_id, *rng);
+                aperture_sample = vec3(uv, mix(1.0, 0.55, max(core * (1.0 - 0.32 * smoothstep(0.21, 0.265, r)), aperture_weight)));
+            }
+        }
+    }
     let primary_NdotV = max(dot(world_normal, wo), 0.0001);
     let primary_F_ab = F_AB(material.perceptual_roughness, primary_NdotV);
 
@@ -108,6 +174,12 @@ fn generate_initial_path(world_position: vec3<f32>, world_normal: vec3<f32>, mat
 
         // Sample the BRDF and trace the next ray
         let next_bounce = evaluate_and_sample_brdf(path.wo, path.normal, path.material, F_ab, rng);
+        @if(DLSS_RR_GUIDE_BUFFERS && !RESTIR) {
+            if bounce == 0u {
+                primary_direct = path.radiance;
+                aperture_sample = vec3(0.0);
+            }
+        }
         if next_bounce.pdf == 0.0 { break; }
         let ray_cone = ray_cone_apply_roughness(path.ray_cone, path.material.roughness, next_bounce.diffuse_selected, bounce == 0u);
 

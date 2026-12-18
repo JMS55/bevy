@@ -7,6 +7,10 @@ import package::scene::bindings::{trace_ray, trace_ray_previous_frame, RAY_T_MIN
 
 enable wgpu_ray_query;
 
+// A nonzero third component supplies a first-bounce sample to the real-time
+// renderer. Other integrators keep the default zero value and their own RNG.
+var<private> aperture_sample: vec3<f32>;
+
 fn power_heuristic(f: f32, g: f32) -> f32 {
     return balance_heuristic(f * f, g * g);
 }
@@ -30,7 +34,16 @@ fn sample_ggx_vndf(wi_tangent: vec3<f32>, roughness: f32, rng: ptr<function, u32
     }
 
     let i = wi_tangent;
-    let rand = rand_vec2f(rng);
+    var rand: vec2<f32>;
+    if aperture_sample.z > 0.0 {
+        // Contract the stochastic core in GGX slope space. The missing width
+        // is approximated by an image integral in no_restir. This is biased.
+        let scale = aperture_sample.z * aperture_sample.z;
+        let u = aperture_sample.y;
+        rand = vec2(aperture_sample.x, (scale * u) / (1.0 - u + scale * u));
+    } else {
+        rand = rand_vec2f(rng);
+    }
     let i_std = normalize(vec3(i.xy * roughness, i.z));
     let phi = PI_2 * rand.x;
     let a = roughness;

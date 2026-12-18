@@ -9,6 +9,10 @@ import package::scene::bindings::{MIRROR_ROUGHNESS_THRESHOLD, resolve_previous_f
 
 enable wgpu_ray_query;
 
+// This invocation may shade a diffuse path, leaving the glossy motion unknown.
+// A zero z distinguishes a missing sample from a stationary reflected point.
+var<private> reflection_motion: vec3<f32>;
+
 /// A surface is replaced outright only when nearly all of its reflectance leaves through the delta
 /// lobe.
 const FULL_REPLACEMENT_FRACTION = 0.9;
@@ -112,7 +116,9 @@ fn psr_chain_mirror(psr: PsrState, plane_normal: vec3<f32>) -> PsrState {
 
 fn psr_environment_miss(pixel_id: vec2<u32>, primary_wo: vec3<f32>) {
     let far_position = view.world_position - (primary_wo * ENVIRONMENT_VIRTUAL_DISTANCE);
-    textureStore(specular_motion_vectors, pixel_id, vec4(calculate_motion_vector(far_position, far_position), vec2(0.0)));
+    let velocity = calculate_motion_vector(far_position, far_position);
+    reflection_motion = vec3(velocity, 1.0);
+    textureStore(specular_motion_vectors, pixel_id, vec4(velocity, vec2(0.0)));
 }
 
 /// Primary surface replacement for perfect mirrors. The reflection chain has been followed to its
@@ -143,6 +149,7 @@ fn replace_primary_surface(
     let virtual_previous_position = virtual_position + apply_mirror_chain(psr, world_motion);
     let specular_motion_vector = calculate_motion_vector(virtual_position, virtual_previous_position);
 
+    reflection_motion = vec3(specular_motion_vector, psr.reflection_length / path_length);
     textureStore(specular_motion_vectors, pixel_id, vec4(specular_motion_vector, vec2(0.0)));
 
     if !psr.replace_fully {

@@ -193,17 +193,15 @@ pub struct SolariLighting {
     /// map light, and leak sky lighting into the cache.
     pub world_cache_max_gi_ray_distance: f32,
 
-    /// Soft upper limit on the number of world cache cells to update each frame.
+    /// Maximum number of world cache cells to update each frame.
     ///
     /// Higher values let the cache converge faster after lighting changes at the
     /// cost of more work per frame. Lower values are cheaper but make the cache
     /// slower to update.
     ///
-    /// This is a stochastic target that only takes effect when the number of
-    /// active cells exceeds it: each active cell is then updated with
-    /// probability `target / active_cells`, so on average this many cells
-    /// update, though individual frames may update more or fewer. When there
-    /// are fewer active cells than the target, all of them update every frame.
+    /// When the number of active cells exceeds the budget, updates rotate
+    /// through the active cells in hash order. Otherwise, every active cell
+    /// updates each frame. A budget of zero disables updates.
     pub world_cache_cell_updates_soft_target: u32,
 
     /// Size of a world cache cell at the lowest LOD, in meters.

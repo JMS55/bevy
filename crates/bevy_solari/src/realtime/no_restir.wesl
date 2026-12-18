@@ -13,7 +13,7 @@ enable wgpu_ray_query;
 
 // Experimental A/B switch. Set to true to reduce feedback on fast surfaces.
 // This changes only the value stored for the next frame.
-const SHORTEN_HISTORY_IN_MOTION = false;
+const SHORTEN_HISTORY_IN_MOTION = true;
 
 // Prototype storage for one record per internal pixel. The cache writes
 // position and normal only. Frame stride 5782582 flips bit one on each
@@ -74,16 +74,14 @@ fn projected_aperture(pixel: vec2<u32>, surface: ResolvedGPixel, depth: f32, fre
     let radius = surface.material.roughness * abs(view.clip_from_view[1][1]) * size.y * 0.65;
     let stride = vec2(clamp(radius * cosine * 0.3, 1.0, 2.0), clamp(radius * 0.28, 1.0, 3.0));
     let taps = array(
-        vec2(-2.0, -2.0), vec2(0.0, -2.0), vec2(2.0, -2.0),
-        vec2(-1.0, -1.0), vec2(1.0, -1.0),
-        vec2(-2.0, 0.0), vec2(0.0), vec2(2.0, 0.0),
-        vec2(-1.0, 1.0), vec2(1.0, 1.0),
-        vec2(-2.0, 2.0), vec2(0.0, 2.0), vec2(2.0, 2.0),
+        vec2(0.0),
+        vec2(-1.0, -1.0), vec2(1.0, -1.0), vec2(-1.0, 1.0), vec2(1.0, 1.0),
+        vec2(0., -2.), vec2(0., 2.), vec2(-2., 0.), vec2(2., 0.)
     );
     var sum = vec4(0.0);
     var weight_sum = 0.0;
     var prediction = fresh;
-    for (var i = 0u; i < 13u; i++) {
+    for (var i = 0u; i < 9u; i++) {
         let loc = vec2i(round(center)) + vec2i(round(taps[i] * stride));
         if any(loc < vec2i(0)) || any(loc >= vec2i(size)) { continue; }
         let address = u32(loc.x) + u32(loc.y) * u32(size.x);
@@ -98,7 +96,7 @@ fn projected_aperture(pixel: vec2<u32>, surface: ResolvedGPixel, depth: f32, fre
         let ratio = f32((bits >> 20u) & 15u) / 15.0;
         let scale = exp2(f32((bits >> 15u) & 31u) - 15.0) / 31.0;
         let color = vec3f(vec3u(bits, bits >> 5u, bits >> 10u) & vec3u(31u)) * scale;
-        if i == 6u { prediction = color; }
+        if i == 0u { prediction = color; }
 
         let delta = vec2f(loc) - center;
         let width = radius * max(0.15, sqrt(fraction * ratio)) * vec2(1.3, cosine * 1.5);
@@ -116,10 +114,10 @@ fn projected_aperture(pixel: vec2<u32>, surface: ResolvedGPixel, depth: f32, fre
     // A signed prediction error lets new lighting affect the result immediately.
     // Feed back some unfiltered radiance to limit repeated spatial diffusion.
     let average = sum / weight_sum;
-    let value = max(vec3(0.0), average.rgb + 0.38 * (fresh - prediction));
+    let value = max(vec3(0.0), average.rgb + 0.29 * (fresh - prediction));
 
     let guide = mix(primary, sky, mix(fraction, average.w, 0.8));
-    textureStore(specular_motion_vectors, pixel, vec4(mix(velocity, guide, 0.7), vec2(0.0)));
+    textureStore(specular_motion_vectors, pixel, vec4(mix(velocity, guide, 0.7 * aperture_weight), vec2(0.0)));
     return vec4(value, mix(fraction, average.w, 0.55));
 }
 

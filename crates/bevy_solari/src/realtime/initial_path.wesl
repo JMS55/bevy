@@ -21,12 +21,12 @@ enable wgpu_ray_query;
 var<private> primary_direct: vec3<f32>;
 var<private> aperture_weight: f32;
 
-// During motion, distribute a randomized spiral of directions over a 4x4
+// During motion, distribute a randomized spiral of directions over a 2x2
 // pixel tile. At rest use a per-pixel low-discrepancy sequence instead.
 @if(DLSS_RR_GUIDE_BUFFERS && !RESTIR)
 fn reflection_sample(pixel: vec2<u32>, seed: u32) -> vec2<f32> {
-    let offset = pixel & vec2u(3u);
-    let index = offset.x + 4u * offset.y;
+    let offset = pixel & vec2u(1u);
+    let index = offset.x + 2u * offset.y;
     let tile = seed - offset.x - offset.y * u32(view.main_pass_viewport.z);
     let velocity = load_motion_vector(pixel) * view.main_pass_viewport.zw;
     var sample_uv: vec2<f32>;
@@ -40,10 +40,10 @@ fn reflection_sample(pixel: vec2<u32>, seed: u32) -> vec2<f32> {
     } else {
         var state = tile ^ 0xab3d1029u;
         let bits = rand_u(&state);
-        let rank = f32((index * 5u + (bits >> 24u)) & 15u);
+        let rank = f32((index * 3u + (bits >> 24u)) & 3u);
         let phase = f32(bits & 65535u) / 65536.0;
         let shift = f32((bits >> 16u) & 255u) / 256.0;
-        sample_uv = vec2(fract(phase + rank * 0.61803399), (rank + shift) / 16.0);
+        sample_uv = vec2(fract(phase + rank * 0.61803399), (rank + shift) / 4.0);
     }
     return sample_uv;
 }
@@ -116,21 +116,35 @@ fn generate_initial_path(world_position: vec3<f32>, world_normal: vec3<f32>, mat
     let wo = normalize(view.world_position - world_position);
     @if(DLSS_RR_GUIDE_BUFFERS && !RESTIR) {
         let size = vec2u(view.main_pass_viewport.zw);
-        if size.x * size.y <= WORLD_CACHE_SIZE && material.roughness > MIRROR_ROUGHNESS_THRESHOLD && material.roughness <= 0.0625 {
-            // A subpixel cone cannot be resolved by an image-space integral.
-            // Blend both the sample distribution and reconstruction across the transition.
+        let r = material.perceptual_roughness;
+        if size.x * size.y <= WORLD_CACHE_SIZE && material.roughness > MIRROR_ROUGHNESS_THRESHOLD && r < 0.365 {
             let focal = abs(view.clip_from_view[1][1]) * f32(size.y);
             let nv = max(0.0001, dot(world_normal, wo));
-            let spec = specular_fraction(material, F_AB(material.perceptual_roughness, nv));
-            // Rapid normal change bends the virtual image. Divide the angular
-            // width by both the primary ray differential and normal variation.
+            let spec = specular_fraction(material, F_AB(r, nv));
             let bend = reflector_curvature(pixel_id, world_normal);
             let width = material.roughness / (1.0 / focal + bend);
-
-            aperture_weight = smoothstep(3.0, 12.0, width) * smoothstep(0.35, 0.70, spec);
-            if aperture_weight > 0.0 {
+            let strength = smoothstep(3.0, 12.0, width) * smoothstep(0.35, 0.70, spec);
+            // Reduce history reuse near the cutoff where adjacent pixels have
+            // different roughness. Keep the full filter on polished surfaces.
+            if r <= 0.25 {
+                var influence = 1.0;
+                if r > 0.164 {
+                    let limit = vec2u(size) - 1u;
+                    let across = unpack4x8unorm(textureLoad(gbuffer, min(pixel_id + vec2u(2u, 0u), limit), 0).r).a;
+                    let down = unpack4x8unorm(textureLoad(gbuffer, min(pixel_id + vec2u(0u, 2u), limit), 0).r).a;
+                    let spread = max(abs(across - r),abs(down - r));
+                    let consistency = 1.0 - smoothstep(0.0, 0.016, spread);
+                    influence = mix(1.0, 0.9 * consistency, smoothstep(0.164, 0.25, r));
+                }
+                aperture_weight = strength * influence;
+            }
+            // Taper the ray contraction separately. A sudden change of the
+            // sampled lobe can leave seams in textures crossing the cutoff.
+            let flatness = smoothstep(0.05, 0.13, r) * (1.0 - smoothstep(0.25, 0.365, r));
+            let core = flatness * smoothstep(0.32, 0.70, spec) * (1.0 - smoothstep(0.0005, 0.012, bend));
+            if core > 0.0 || aperture_weight > 0.0 {
                 let uv = reflection_sample(pixel_id, *rng);
-                aperture_sample = vec3(uv, mix(1.0, 0.55, aperture_weight));
+                aperture_sample = vec3(uv, mix(1.0, 0.55, max(core * (1.0 - 0.32 * smoothstep(0.21, 0.265, r)), aperture_weight)));
             }
         }
     }

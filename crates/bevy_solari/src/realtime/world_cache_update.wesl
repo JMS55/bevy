@@ -18,23 +18,46 @@ const WORLD_CACHE_RAY_FLAG = RAY_FLAG_FORCE_OPAQUE;
 @if(!WORLD_CACHE_FORCE_OPAQUE)
 const WORLD_CACHE_RAY_FLAG = RAY_FLAG_NONE;
 
+// Each workgroup sees a dispersed set of hashed world-space cells.
+var<workgroup> observed_change: array<vec2<f32>, 64>;
+
 @compute @workgroup_size(64, 1, 1)
 fn update_world_cache(@builtin(workgroup_id) workgroup_id: vec3<u32>, @builtin(global_invocation_id) thread_id: vec3<u32>) {
     let active_cell_id = get_active_cell(thread_id.x);
+    let lane = thread_id.x % 64u;
+    var cell_index = 0u;
+    var new_radiance = vec3(0.0);
+    var old_radiance = vec4(0.0);
+    if active_cell_id != NO_ACTIVE_CELL {
+        cell_index = world_cache.active_cell_indices[active_cell_id];
+        let geometry_data = world_cache.geometry_data[cell_index];
+        var rng = cell_index + constants.frame_rng;
+
+        // Direct light
+        new_radiance = sample_random_light_ris(geometry_data.world_position, geometry_data.world_normal, workgroup_id.xy, &rng);
+
+        // Indirect light
+        new_radiance += trace_gi_ray(geometry_data.world_position, geometry_data.world_normal, cell_index, &rng);
+
+        // Blend the new sample into the cell
+        old_radiance = world_cache.radiance[cell_index];
+    }
+    // Normalize against the prior estimate so no single bright cell dominates.
+    let prior = luminance(old_radiance.rgb);
+    let current = luminance(new_radiance);
+    let pair = vec2(prior, min(current, 8.0 * prior)) / max(prior, 0.01);
+    observed_change[lane] = select(vec2(0.0), pair, old_radiance.a >= 6.0);
+    workgroupBarrier();
+    var cohort = vec2(0.0);
+    for (var i = 0u; i < 64u; i++) {
+        cohort += observed_change[i];
+    }
     if active_cell_id == NO_ACTIVE_CELL { return; }
-
-    let cell_index = world_cache.active_cell_indices[active_cell_id];
-    let geometry_data = world_cache.geometry_data[cell_index];
-    var rng = cell_index + constants.frame_rng;
-
-    // Direct light
-    var new_radiance = sample_random_light_ris(geometry_data.world_position, geometry_data.world_normal, workgroup_id.xy, &rng);
-
-    // Indirect light
-    new_radiance += trace_gi_ray(geometry_data.world_position, geometry_data.world_normal, cell_index, &rng);
-
-    // Blend the new sample into the cell
-    let old_radiance = world_cache.radiance[cell_index];
+    let ratio = clamp(cohort.y / max(cohort.x, 0.001), 0.1, 4.0);
+    let consensus = cohort.x >= 28.0 && (ratio < 0.55 || ratio > 1.9);
+    if consensus {
+        old_radiance = vec4(old_radiance.rgb * ratio, old_radiance.a);
+    }
     let luminance_delta = world_cache.luminance_deltas[cell_index];
 
     // https://bsky.app/profile/gboisse.bsky.social/post/3m5blga3ftk2a

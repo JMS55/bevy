@@ -11,6 +11,10 @@ import package::realtime::resolve_dlss_rr_textures::reflection_motion;
 
 enable wgpu_ray_query;
 
+// Experimental A/B switch. Set to true to reduce feedback on fast surfaces.
+// This changes only the value stored for the next frame.
+const SHORTEN_HISTORY_IN_MOTION = false;
+
 // Prototype storage for one record per internal pixel. The cache writes
 // position and normal only. Frame stride 5782582 flips bit one on each
 // consecutive frame. Never read the word that this dispatch writes.
@@ -144,7 +148,12 @@ fn initial_and_shade(@builtin(workgroup_id) workgroup_id: vec3<u32>, @builtin(gl
             if aperture_weight > 0.0 {
                 let fresh = max(vec3(0.0), pixel_color - primary_direct);
                 let result = projected_aperture(global_id.xy, surface, depth, fresh);
-                record = pack_sample(mix(fresh, result.rgb, 0.65), result.w, depth);
+                var feedback = 0.65;
+                if SHORTEN_HISTORY_IN_MOTION {
+                    let motion_pixels = length(load_motion_vector(global_id.xy) * view.main_pass_viewport.zw);
+                    feedback -= 0.35 * smoothstep(3.0, 14.0, motion_pixels);
+                }
+                record = pack_sample(mix(fresh, result.rgb, feedback), result.w, depth);
                 pixel_color = primary_direct + mix(fresh, result.rgb, aperture_weight);
             }
             store_sample(pixel_index, record);

@@ -317,25 +317,6 @@ fn build_light_grid(@builtin(workgroup_id) workgroup_id: vec3<u32>, @builtin(num
         let alive = select(0u, 1u, live_index < atomicLoad(&light_grid.live_cells));
         cell_alive = alive;
 
-        // Pick random neighbors, any of the 26 around the cell. The neighbor point is looked up at
-        // its own LOD, so neighbors across a LOD boundary are found too.
-        if alive != 0u {
-            var rng = (cell_index * 0x9E3779B9u) ^ (constants.light_grid_frame * 0x85EBCA6Bu);
-            for (var n = 0u; n < neighbor_count; n++) {
-                rng = rng * 747796405u + 2891336453u;
-                var direction = rng % 26u;
-                direction += select(0u, 1u, direction >= 13u); // Skip the cell itself
-                let offset = vec3(f32(direction % 3u), f32((direction / 3u) % 3u), f32(direction / 9u)) - 1.0;
-                let neighbor_point = cell_min + (offset + 0.5) * cell_size;
-                let neighbor_key = find_light_grid_cell(neighbor_point);
-                var list = vec2(LIGHT_GRID_NO_LIST_NOT_BUILT, 0u);
-                if neighbor_key < LIGHT_GRID_SIZE && neighbor_key != cell_index {
-                    list = load_cell_list(neighbor_key, previous_parity);
-                }
-                neighbor_lists[n] = list;
-            }
-        }
-
         atomicStore(&max_weight_bits, 0u);
         atomicStore(&candidate_counter, 0u);
     }
@@ -388,6 +369,26 @@ fn build_light_grid(@builtin(workgroup_id) workgroup_id: vec3<u32>, @builtin(num
     let light_count = arrayLength(&light_sources);
     let threshold = constants.light_grid_contribution_threshold / view.exposure;
 
+    let local_count = local_light_count();
+    // Pick random neighbors, any of the 26 around the cell. The neighbor point is looked up at
+    // its own LOD, so neighbors across a LOD boundary are found too.
+    if thread_index == 0u && local_count > LIGHT_GRID_EXPLORATION_COUNT {
+        var rng = (cell_index * 0x9E3779B9u) ^ (constants.light_grid_frame * 0x85EBCA6Bu);
+        for (var n = 0u; n < neighbor_count; n++) {
+            rng = rng * 747796405u + 2891336453u;
+            var direction = rng % 26u;
+            direction += select(0u, 1u, direction >= 13u); // Skip the cell itself
+            let offset = vec3(f32(direction % 3u), f32((direction / 3u) % 3u), f32(direction / 9u)) - 1.0;
+            let neighbor_point = cell_min + (offset + 0.5) * cell_size;
+            let neighbor_key = find_light_grid_cell(neighbor_point);
+            var list = vec2(LIGHT_GRID_NO_LIST_NOT_BUILT, 0u);
+            if neighbor_key < LIGHT_GRID_SIZE && neighbor_key != cell_index {
+                list = load_cell_list(neighbor_key, previous_parity);
+            }
+            neighbor_lists[n] = list;
+        }
+    }
+
     let mask_word_count = (light_count + 31u) / 32u;
     for (var word = thread_index; word < mask_word_count; word += WORKGROUP_SIZE) {
         atomicStore(&light_mask[word], 0u);
@@ -400,7 +401,6 @@ fn build_light_grid(@builtin(workgroup_id) workgroup_id: vec3<u32>, @builtin(num
     // Gather candidates, testing each against a threshold on its contribution after exposure
 
     // When the window covers every local light, last frame's lists add nothing
-    let local_count = local_light_count();
     let window_size = min(LIGHT_GRID_EXPLORATION_COUNT, local_count);
     if window_size < local_count {
         let own_list = unpack_cell_list(load_cell_list(cell_index, previous_parity));
@@ -426,11 +426,15 @@ fn build_light_grid(@builtin(workgroup_id) workgroup_id: vec3<u32>, @builtin(num
     }
     let found_count = workgroupUniformLoad(&candidate_count);
 
-    // Each thread owns a contiguous range of mask words, so that writing them out in thread order
-    // keeps the list sorted by light id
+    // Split each mask word between lanes when there are fewer words than
+    // threads. Contiguous ranges keep both prefix scans in light ID order.
+    // Round the lights per lane up to a power of two, capped at one word.
+    let bits_per_lane = 1u << min(5u, 32u - countLeadingZeros((max(light_count, 1u) - 1u) / WORKGROUP_SIZE));
+    let first_bit = thread_index * bits_per_lane;
     let words_per_thread = (mask_word_count + WORKGROUP_SIZE - 1u) / WORKGROUP_SIZE;
-    let word_start = min(thread_index * words_per_thread, mask_word_count);
+    let word_start = min((first_bit >> 5u) * words_per_thread, mask_word_count);
     let word_end = min(word_start + words_per_thread, mask_word_count);
+    let lane_mask = (0xffffffffu >> (32u - bits_per_lane)) << (first_bit & 31u);
     let max_weight = bitcast<f32>(atomicLoad(&max_weight_bits));
 
     // Keep only the heaviest candidates if there are too many: every candidate in the bins at or
@@ -457,7 +461,7 @@ fn build_light_grid(@builtin(workgroup_id) workgroup_id: vec3<u32>, @builtin(num
     var thread_light_count = 0u;
     var thread_unit_sum = 0u;
     for (var word = word_start; word < word_end; word++) {
-        var bits = atomicLoad(&light_mask[word]);
+        var bits = atomicLoad(&light_mask[word]) & lane_mask;
         while bits != 0u {
             let light_id = (word << 5u) | firstTrailingBit(bits);
             let units = light_units(light_id, cell_min, cell_size, max_weight, min_weight, units_per_max_weight, cutoff.x);
@@ -504,7 +508,7 @@ fn build_light_grid(@builtin(workgroup_id) workgroup_id: vec3<u32>, @builtin(num
     var index = list.x + thread_light_counts[thread_index] - thread_light_count;
     var cumulative_units = thread_units[thread_index] - thread_unit_sum;
     for (var word = word_start; word < word_end; word++) {
-        var bits = atomicLoad(&light_mask[word]);
+        var bits = atomicLoad(&light_mask[word]) & lane_mask;
         while bits != 0u {
             let light_id = (word << 5u) | firstTrailingBit(bits);
             bits &= bits - 1u;

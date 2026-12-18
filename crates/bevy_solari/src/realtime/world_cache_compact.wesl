@@ -18,43 +18,62 @@ struct DispatchIndirectArgs {
 var<workgroup> w1: array<u32, 1024u>;
 var<workgroup> w2: array<u32, 1024u>;
 
-@compute @workgroup_size(1024, 1, 1)
-fn decay_world_cache(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    var life = world_cache.life[global_id.x];
-    if life > 0u {
-        life = select(life - 1u, 0u, bool(constants.reset));
-        world_cache.life[global_id.x] = life;
+// Decay and local compaction share a dispatch. Retain the old entry point
+// only to run against the existing host-side dispatch sequence.
+@compute @workgroup_size(1)
+fn decay_world_cache() {}
 
-        if life == 0u {
-            world_cache.checksums[global_id.x] = WORLD_CACHE_EMPTY_CELL;
-            world_cache.radiance[global_id.x] = vec4(0.0);
-            world_cache.luminance_deltas[global_id.x] = 0.0;
-        }
-    }
-}
-
-@compute @workgroup_size(1024, 1, 1)
+@compute @workgroup_size(256)
 fn compact_world_cache_single_block(
-    @builtin(global_invocation_id) cell_id: vec3<u32>,
+    @builtin(workgroup_id) group: vec3<u32>,
     @builtin(local_invocation_index) t: u32,
 ) {
-    if t == 0u { w1[0u] = 0u; } else { w1[t] = u32(world_cache.life[cell_id.x - 1u] != 0u); }; workgroupBarrier();
-    if t < 1u { w2[t] = w1[t]; } else { w2[t] = w1[t] + w1[t - 1u]; } workgroupBarrier();
-    if t < 2u { w1[t] = w2[t]; } else { w1[t] = w2[t] + w2[t - 2u]; } workgroupBarrier();
-    if t < 4u { w2[t] = w1[t]; } else { w2[t] = w1[t] + w1[t - 4u]; } workgroupBarrier();
-    if t < 8u { w1[t] = w2[t]; } else { w1[t] = w2[t] + w2[t - 8u]; } workgroupBarrier();
-    if t < 16u { w2[t] = w1[t]; } else { w2[t] = w1[t] + w1[t - 16u]; } workgroupBarrier();
-    if t < 32u { w1[t] = w2[t]; } else { w1[t] = w2[t] + w2[t - 32u]; } workgroupBarrier();
-    if t < 64u { w2[t] = w1[t]; } else { w2[t] = w1[t] + w1[t - 64u]; } workgroupBarrier();
-    if t < 128u { w1[t] = w2[t]; } else { w1[t] = w2[t] + w2[t - 128u]; } workgroupBarrier();
-    if t < 256u { w2[t] = w1[t]; } else { w2[t] = w1[t] + w1[t - 256u]; } workgroupBarrier();
-    if t < 512u { world_cache.a[cell_id.x] = w2[t]; } else { world_cache.a[cell_id.x] = w2[t] + w2[t - 512u]; }
+    let start = group.x * 1024u + t * 4u;
+    var mask = 0u;
+    for (var i = 0u; i < 4u; i++) {
+        let id = start + i;
+        let life = world_cache.life[id];
+        if life > 0u {
+            let left = select(life - 1u, 0u, bool(constants.reset));
+            world_cache.life[id] = left;
+            if left == 0u {
+                world_cache.checksums[id] = WORLD_CACHE_EMPTY_CELL;
+                world_cache.radiance[id] = vec4(0.0);
+                world_cache.luminance_deltas[id] = 0.0;
+            } else {
+                mask |= 1u << i;
+            }
+        }
+    }
+    let count = countOneBits(mask);
+    w1[t] = count;
+    workgroupBarrier();
+    if t < 1u { w2[t] = w1[t]; } else { w2[t] = w1[t] + w1[t - 1u]; }
+    workgroupBarrier();
+    if t < 2u { w1[t] = w2[t]; } else { w1[t] = w2[t] + w2[t - 2u]; }
+    workgroupBarrier();
+    if t < 4u { w2[t] = w1[t]; } else { w2[t] = w1[t] + w1[t - 4u]; }
+    workgroupBarrier();
+    if t < 8u { w1[t] = w2[t]; } else { w1[t] = w2[t] + w2[t - 8u]; }
+    workgroupBarrier();
+    if t < 16u { w2[t] = w1[t]; } else { w2[t] = w1[t] + w1[t - 16u]; }
+    workgroupBarrier();
+    if t < 32u { w1[t] = w2[t]; } else { w1[t] = w2[t] + w2[t - 32u]; }
+    workgroupBarrier();
+    if t < 64u { w2[t] = w1[t]; } else { w2[t] = w1[t] + w1[t - 64u]; }
+    workgroupBarrier();
+    if t < 128u { w1[t] = w2[t]; } else { w1[t] = w2[t] + w2[t - 128u]; }
+    let offset = w1[t] - count;
+    world_cache.a[group.x * 1024u + t] = (offset << 4u) | mask;
+    if t == 255u {
+        world_cache.a[group.x * 1024u + 1023u] = offset + count;
+    }
 }
 
 @compute @workgroup_size(1024, 1, 1)
 fn compact_world_cache_blocks(@builtin(local_invocation_index) t: u32) {
     let block_count = WORLD_CACHE_SIZE / 1024u;
-    if t == 0u || t >= block_count { w1[t] = 0u; } else { w1[t] = world_cache.a[t * 1024u - 1u] + u32(world_cache.life[t * 1024u - 1u] != 0u); }; workgroupBarrier();
+    if t == 0u || t >= block_count { w1[t] = 0u; } else { w1[t] = world_cache.a[t * 1024u - 1u]; }; workgroupBarrier();
     if t < 1u { w2[t] = w1[t]; } else { w2[t] = w1[t] + w1[t - 1u]; } workgroupBarrier();
     if t < 2u { w1[t] = w2[t]; } else { w1[t] = w2[t] + w2[t - 2u]; } workgroupBarrier();
     if t < 4u { w2[t] = w1[t]; } else { w2[t] = w1[t] + w1[t - 4u]; } workgroupBarrier();
@@ -68,20 +87,21 @@ fn compact_world_cache_blocks(@builtin(local_invocation_index) t: u32) {
     if t < 512u { world_cache.b[t] = w2[t]; } else { world_cache.b[t] = w2[t] + w2[t - 512u]; }
 }
 
-@compute @workgroup_size(1024, 1, 1)
+@compute @workgroup_size(256)
 fn compact_world_cache_write_active_cells(
-    @builtin(global_invocation_id) cell_id: vec3<u32>,
-    @builtin(workgroup_id) workgroup_id: vec3<u32>,
+    @builtin(workgroup_id) group: vec3<u32>,
+    @builtin(local_invocation_index) t: u32,
 ) {
-    let compacted_index = world_cache.a[cell_id.x] + world_cache.b[workgroup_id.x];
-    let cell_active = world_cache.life[cell_id.x] != 0u;
-
-    if cell_active {
-        world_cache.active_cell_indices[compacted_index] = cell_id.x;
+    let packed = world_cache.a[group.x * 1024u + t];
+    var mask = packed & 15u;
+    var dest = (packed >> 4u) + world_cache.b[group.x];
+    while mask != 0u {
+        world_cache.active_cell_indices[dest] = group.x * 1024u + t * 4u + firstTrailingBit(mask);
+        mask &= mask - 1u;
+        dest += 1u;
     }
-
-    if cell_id.x == WORLD_CACHE_SIZE - 1u {
-        let active_cell_count = compacted_index + u32(cell_active);
+    if group.x == WORLD_CACHE_SIZE / 1024u - 1u && t == 255u {
+        let active_cell_count = dest;
         let previous_active_cell_count = world_cache.active_cells_count;
         world_cache.active_cells_count = active_cell_count;
 

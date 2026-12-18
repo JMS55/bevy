@@ -19,7 +19,8 @@ import bevy_pbr::render::utils::{rand_f, rand_range_u, rand_u};
 import package::realtime::bindings::{constants, directional_light_count, light_grid, light_tile_resolved_samples, light_tile_samples, local_light_count, view};
 import package::realtime::light_grid::{cell_light_pdf, sample_cell_light, scale_random, LightGridCell};
 import package::realtime::presample_light_tiles::unpack_resolved_light_sample;
-import package::scene::sampling::{generate_light_sample, LightSample, NULL_LIGHT_ID, ResolvedLightSample};
+import package::scene::bindings::{light_sources, LightSource, LIGHT_SOURCE_KIND_DIRECTIONAL};
+import package::scene::sampling::{resolve_light_sample, LightSample, NULL_LIGHT_ID, ResolvedLightSample};
 
 enable wgpu_ray_query;
 
@@ -154,9 +155,13 @@ fn generate_light_candidate(i: u32, split: LightCandidateSplit, cell: LightGridC
         let directional_count = directional_light_count();
         // Directional lights come first in the light array
         let light_id = rand_range_u(directional_count, rng);
-        var sample = generate_light_sample(light_id, rng);
-        sample.resolved_light_sample.inverse_pdf *= f32(directional_count) / split.directional_weight;
-        return LightCandidate(sample.light_sample, NO_LIGHT_TILE_SLOT, sample.resolved_light_sample);
+        let light_sample = LightSample(light_id << 16u, rand_u(rng));
+        // The prefix only contains directional lights. Make that known at compile time
+        // so the RIS loop does not have to handle mesh and analytic local light sampling.
+        let source = LightSource(LIGHT_SOURCE_KIND_DIRECTIONAL, light_sources[light_id].id);
+        var resolved = resolve_light_sample(light_sample, source);
+        resolved.inverse_pdf *= f32(directional_count) / split.directional_weight;
+        return LightCandidate(light_sample, NO_LIGHT_TILE_SLOT, resolved);
     }
 
     if i < split.directional + split.cell {

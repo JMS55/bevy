@@ -1,7 +1,9 @@
+import constants::WORLD_CACHE_SIZE;
 import bevy_core_pipeline::tonemapping::tonemapping_luminance as luminance;
 import bevy_pbr::render::utils::{rand_f, rand_range_u, sample_cosine_hemisphere};
 import bevy_render::maths::PI;
-import package::realtime::light_candidates::{generate_light_candidate, light_candidate_count, light_candidate_split};
+import package::realtime::light_candidates::{generate_light_candidate, light_candidate_count, light_candidate_split, realize_light_candidate_split};
+import package::realtime::light_grid::light_grid_existing_cell_at;
 import package::realtime::atmosphere::calculate_light_contribution;
 import package::scene::sampling::{trace_visibility, sample_environment_map_light};
 import package::scene::bindings::{trace_ray, resolve_ray_hit_full, RAY_T_MIN};
@@ -19,15 +21,27 @@ const WORLD_CACHE_RAY_FLAG = RAY_FLAG_FORCE_OPAQUE;
 @if(!WORLD_CACHE_FORCE_OPAQUE)
 const WORLD_CACHE_RAY_FLAG = RAY_FLAG_NONE;
 
+// Walk the compacted list in hash order instead of randomly rejecting lanes.
+// The first slot may equal count when there are no live keys after the cursor.
+// At most one wrap is necessary because we dispatch no more than count updates.
+fn update_slot(i: u32, count: u32, budget: u32) -> u32 {
+    if count <= budget { return i; }
+    let slot = world_cache.first_update_slot + i;
+    return select(slot, slot - count, slot >= count);
+}
+
 @compute @workgroup_size(64, 1, 1)
 fn sample_di(@builtin(workgroup_id) workgroup_id: vec3<u32>, @builtin(global_invocation_id) active_cell_id: vec3<u32>) {
-    if active_cell_id.x >= world_cache.active_cells_count { return; }
+    let count = world_cache.active_cells_count;
+    let budget = min(count, constants.world_cache_cell_updates_soft_target);
+    if active_cell_id.x >= budget { return; }
 
-    let cell_index = world_cache.active_cell_indices[active_cell_id.x];
+    let cell_index = world_cache.active_cell_indices[update_slot(active_cell_id.x, count, budget)];
     let geometry_data = world_cache.geometry_data[cell_index];
     var rng = cell_index + constants.frame_rng;
 
-    if rand_f(&rng) >= f32(constants.world_cache_cell_updates_soft_target) / f32(world_cache.active_cells_count) { return; }
+    // Keep the original stream following the former rejection draw.
+    _ = rand_f(&rng);
 
     let new_radiance = sample_random_light_ris(geometry_data.world_position, geometry_data.world_normal, workgroup_id.xy, &rng);
 
@@ -36,13 +50,16 @@ fn sample_di(@builtin(workgroup_id) workgroup_id: vec3<u32>, @builtin(global_inv
 
 @compute @workgroup_size(64, 1, 1)
 fn sample_gi(@builtin(workgroup_id) workgroup_id: vec3<u32>, @builtin(global_invocation_id) active_cell_id: vec3<u32>) {
-    if active_cell_id.x >= world_cache.active_cells_count { return; }
+    let count = world_cache.active_cells_count;
+    let budget = min(count, constants.world_cache_cell_updates_soft_target);
+    if active_cell_id.x >= budget { return; }
 
-    let cell_index = world_cache.active_cell_indices[active_cell_id.x];
+    let cell_index = world_cache.active_cell_indices[update_slot(active_cell_id.x, count, budget)];
     let geometry_data = world_cache.geometry_data[cell_index];
     var rng = cell_index + constants.frame_rng;
 
-    if rand_f(&rng) >= f32(constants.world_cache_cell_updates_soft_target) / f32(world_cache.active_cells_count) { return; }
+    // Keep the original stream following the former rejection draw.
+    _ = rand_f(&rng);
 
     let ray_direction = sample_cosine_hemisphere(geometry_data.world_normal, &rng);
     let ray = trace_ray(geometry_data.world_position + (geometry_data.world_normal * RAY_T_MIN), ray_direction, RAY_T_MIN, constants.world_cache_max_gi_ray_distance, WORLD_CACHE_RAY_FLAG);
@@ -61,12 +78,16 @@ fn sample_gi(@builtin(workgroup_id) workgroup_id: vec3<u32>, @builtin(global_inv
 
 @compute @workgroup_size(64, 1, 1)
 fn blend_new_samples(@builtin(global_invocation_id) active_cell_id: vec3<u32>) {
-    if active_cell_id.x >= world_cache.active_cells_count { return; }
+    let count = world_cache.active_cells_count;
+    let budget = min(count, constants.world_cache_cell_updates_soft_target);
+    if active_cell_id.x >= budget { return; }
 
-    let cell_index = world_cache.active_cell_indices[active_cell_id.x];
-    var rng = cell_index + constants.frame_rng;
-
-    if rand_f(&rng) >= f32(constants.world_cache_cell_updates_soft_target) / f32(world_cache.active_cells_count) { return; }
+    let cell_index = world_cache.active_cell_indices[update_slot(active_cell_id.x, count, budget)];
+    // Only the last update advances the cursor. Remember the hash key rather
+    // than the compacted index, which can change as cells enter and leave.
+    if active_cell_id.x + 1u == budget {
+        world_cache.next_update_key = select((cell_index + 1u) % u32(WORLD_CACHE_SIZE), 0u, count == budget);
+    }
 
     let old_radiance = world_cache.radiance[cell_index];
     let new_radiance = world_cache.active_cells_new_radiance[active_cell_id.x];
@@ -90,7 +111,12 @@ fn blend_new_samples(@builtin(global_invocation_id) active_cell_id: vec3<u32>) {
 
 /// RIS over the directional and local light candidates, then one shadow ray for the winner, see light_candidates.wesl.
 fn sample_random_light_ris(world_position: vec3<f32>, world_normal: vec3<f32>, workgroup_id: vec2<u32>, rng: ptr<function, u32>) -> vec3<f32> {
-    let split = light_candidate_split(constants.world_cache_local_light_sample_count);
+    // World cache cells use the light grid cells that lighting built (they're mostly near visible
+    // surfaces), but don't insert cells of their own: elsewhere, every local candidate is global.
+    // Building cells only the world cache needs costs as much as the rest of the grid, for no
+    // measured gain.
+    let light_grid_cell = light_grid_existing_cell_at(world_position + world_normal * RAY_T_MIN);
+    let split = realize_light_candidate_split(light_candidate_split(constants.world_cache_local_light_sample_count, light_grid_cell), rng);
     var workgroup_rng = (workgroup_id.x * 5782582u) + workgroup_id.y;
     let light_tile_start = rand_range_u(128u, &workgroup_rng) * 1024u;
 
@@ -100,7 +126,7 @@ fn sample_random_light_ris(world_position: vec3<f32>, world_normal: vec3<f32>, w
     var selected_sample_world_position = vec4(0.0);
     for (var i = 0u; i < light_candidate_count(split); i++) {
         // Each candidate's inverse_pdf already includes its strategy's 1 / candidate count
-        let resolved_light_sample = generate_light_candidate(i, split, light_tile_start, rng).resolved_light_sample;
+        let resolved_light_sample = generate_light_candidate(i, split, light_grid_cell, light_tile_start, rng).resolved_light_sample;
         let light_contribution = calculate_light_contribution(resolved_light_sample, world_position, world_normal);
 
         let contribution = light_contribution.radiance * saturate(dot(light_contribution.wi, world_normal));

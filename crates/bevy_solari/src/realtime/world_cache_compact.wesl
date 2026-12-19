@@ -1,6 +1,6 @@
 import package::realtime::world_cache_query::WORLD_CACHE_EMPTY_CELL;
 import package::realtime::bindings::{
-    world_cache,
+    constants, world_cache,
 };
 
 enable wgpu_ray_query;
@@ -80,6 +80,11 @@ fn compact_world_cache_write_active_cells(
     if thread_index == 1023u && workgroup_id.x == 1023u {
         let active_cell_count = compacted_index + u32(cell_active);
         world_cache.active_cells_count = active_cell_count;
-        world_cache_active_cells_dispatch = DispatchIndirectArgs((active_cell_count + 63u) / 64u, 1u, 1u);
+        // The prefix sums give the current list position of the first live key
+        // at or after the cursor, even when the cursor's own entry has expired.
+        let key = world_cache.next_update_key;
+        world_cache.first_update_slot = world_cache.a[key] + world_cache.b[key / 1024u];
+        let update_count = min(active_cell_count, constants.world_cache_cell_updates_soft_target);
+        world_cache_active_cells_dispatch = DispatchIndirectArgs((update_count + 63u) / 64u, 1u, 1u);
     }
 }

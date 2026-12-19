@@ -4,7 +4,8 @@ use bevy_ecs::{
     resource::Resource,
     system::{Res, ResMut},
 };
-use bevy_mesh::{Mesh, MeshRaytracingFlags};
+use bevy_math::Vec3A;
+use bevy_mesh::{Mesh, MeshAttributeCompressionFlags, MeshRaytracingFlags, VertexAttributeValues};
 use bevy_platform::collections::HashMap;
 use bevy_render::{
     diagnostic::{DiagnosticsRecorder, RecordDiagnostics},
@@ -54,8 +55,8 @@ impl BlasManager {
             .is_some_and(|mesh| !mesh.requires.contains(key.opacity.flag()))
     }
 
-    fn require(&mut self, mesh: AssetId<Mesh>, flags: MeshRaytracingFlags) {
-        self.blas.entry(mesh).or_default().requires = flags;
+    pub(super) fn layout(&self, mesh: AssetId<Mesh>) -> VertexLayout {
+        self.blas[&mesh].layout
     }
 
     pub fn changed_meshes(&self) -> &[AssetId<Mesh>] {
@@ -97,6 +98,7 @@ impl BlasManager {
 }
 
 struct MeshBlas {
+    layout: VertexLayout,
     requires: MeshRaytracingFlags,
     opaque: Option<Blas>,
     non_opaque: Option<Blas>,
@@ -105,6 +107,7 @@ struct MeshBlas {
 impl Default for MeshBlas {
     fn default() -> Self {
         Self {
+            layout: VertexLayout::default(),
             requires: MeshRaytracingFlags::empty(),
             opaque: None,
             non_opaque: None,
@@ -189,62 +192,56 @@ pub fn prepare_raytracing_blas(
         return;
     }
 
-    // Record which BLAS added or changed meshes declare, even if none
+    let mut blas_resources = Vec::new();
     for (asset_id, mesh) in &extracted_meshes.extracted {
-        if is_mesh_raytracing_compatible(mesh) {
-            blas_manager.require(*asset_id, mesh.raytracing);
+        let Some(layout) = VertexLayout::from_mesh(mesh) else {
+            continue;
+        };
+        let state = blas_manager.blas.entry(*asset_id).or_default();
+        state.requires = mesh.raytracing;
+        state.layout = layout;
+        if mesh.raytracing.is_empty() {
+            continue;
         }
-    }
+        let vertex_slice = mesh_allocator.mesh_vertex_slice(asset_id).unwrap();
+        let index_slice = mesh_allocator.mesh_index_slice(asset_id).unwrap();
+        let index_format = IndexFormat::from(mesh.indices().unwrap());
+        let positions = BuildPositions::new(mesh, layout, &vertex_slice, &render_device);
 
-    // Create a BLAS for each opacity that added or changed meshes declare
-    let blas_resources = extracted_meshes
-        .extracted
-        .iter()
-        .filter(|(_, mesh)| is_mesh_raytracing_compatible(mesh))
-        .flat_map(|(asset_id, mesh)| {
-            let index_format = IndexFormat::from(mesh.indices().unwrap());
-            BlasOpacity::declared(mesh.raytracing).map(move |opacity| {
-                let key = BlasKey {
-                    mesh: *asset_id,
-                    opacity,
-                };
-                (key, index_format)
-            })
-        })
-        .map(|(key, index_format)| {
-            let vertex_slice = mesh_allocator.mesh_vertex_slice(&key.mesh).unwrap();
-            let index_slice = mesh_allocator.mesh_index_slice(&key.mesh).unwrap();
-
-            let (blas, blas_size) = allocate_blas(
-                &vertex_slice,
-                &index_slice,
-                index_format,
-                key,
-                &render_device,
-            );
-
+        for opacity in BlasOpacity::declared(mesh.raytracing) {
+            let key = BlasKey {
+                mesh: *asset_id,
+                opacity,
+            };
+            let (blas, blas_size) =
+                allocate_blas(&positions, &index_slice, index_format, key, &render_device);
             blas_manager.insert(key, blas);
             blas_manager
                 .compaction_queue
                 .push_back((key, blas_size.vertex_count, false));
-
-            (key, vertex_slice, index_slice, blas_size)
-        })
-        .collect::<Vec<_>>();
+            blas_resources.push((
+                key,
+                positions.clone(),
+                index_slice.buffer,
+                index_slice.range.start,
+                blas_size,
+            ));
+        }
+    }
 
     // Build geometry into each BLAS
     let build_entries = blas_resources
         .iter()
-        .map(|(key, vertex_slice, index_slice, blas_size)| {
+        .map(|(key, positions, index_buffer, first_index, blas_size)| {
             let geometry = BlasTriangleGeometry {
                 size: blas_size,
-                vertex_buffer: vertex_slice.buffer,
-                first_vertex: vertex_slice.range.start,
-                vertex_stride: 48,
-                index_buffer: Some(index_slice.buffer),
-                first_index: Some(index_slice.range.start),
-                transform_buffer: None,
-                transform_buffer_offset: None,
+                vertex_buffer: &positions.buffer,
+                first_vertex: positions.first,
+                vertex_stride: positions.stride,
+                index_buffer: Some(index_buffer),
+                first_index: Some(*first_index),
+                transform_buffer: positions.transform.as_deref(),
+                transform_buffer_offset: positions.transform.as_ref().map(|_| 0),
             };
             BlasBuildEntry {
                 blas: blas_manager.get(key).unwrap(),
@@ -324,15 +321,15 @@ pub fn delete_raytracing_blas(
 }
 
 fn allocate_blas(
-    vertex_slice: &MeshBufferSlice,
+    positions: &BuildPositions,
     index_slice: &MeshBufferSlice,
     index_format: IndexFormat,
     key: BlasKey,
     render_device: &RenderDevice,
 ) -> (Blas, BlasTriangleGeometrySizeDescriptor) {
     let blas_size = BlasTriangleGeometrySizeDescriptor {
-        vertex_format: Mesh::ATTRIBUTE_POSITION.format,
-        vertex_count: vertex_slice.range.len() as u32,
+        vertex_format: positions.format,
+        vertex_count: positions.count,
         index_format: Some(index_format),
         index_count: Some(index_slice.range.len() as u32),
         flags: key.opacity.geometry_flags(),
@@ -340,11 +337,16 @@ fn allocate_blas(
 
     // TODO: If we ever introduce BLAS refits, we need to be aware of the TLAS double-buffer
     // to avoid invalidating the previous frame TLAS
+    let mut flags = AccelerationStructureFlags::PREFER_FAST_TRACE
+        | AccelerationStructureFlags::ALLOW_COMPACTION;
+    flags.set(
+        AccelerationStructureFlags::USE_TRANSFORM,
+        positions.transform.is_some(),
+    );
     let blas = render_device.wgpu_device().create_blas(
         &CreateBlasDescriptor {
             label: Some(&format!("{} {:?}", key.mesh, key.opacity)),
-            flags: AccelerationStructureFlags::PREFER_FAST_TRACE
-                | AccelerationStructureFlags::ALLOW_COMPACTION,
+            flags,
             update_mode: AccelerationStructureUpdateMode::Build,
         },
         BlasGeometrySizeDescriptors::Triangles {
@@ -355,17 +357,217 @@ fn allocate_blas(
     (blas, blas_size)
 }
 
-fn is_mesh_raytracing_compatible(mesh: &Mesh) -> bool {
-    let triangle_list = mesh.primitive_topology() == PrimitiveTopology::TriangleList;
-    let vertex_attributes = mesh
-        .attributes()
-        .map(|(attribute, _)| (attribute.id, attribute.format))
-        .eq([
-            (Mesh::ATTRIBUTE_POSITION.id, Mesh::ATTRIBUTE_POSITION.format),
-            (Mesh::ATTRIBUTE_NORMAL.id, Mesh::ATTRIBUTE_NORMAL.format),
-            (Mesh::ATTRIBUTE_UV_0.id, Mesh::ATTRIBUTE_UV_0.format),
-            (Mesh::ATTRIBUTE_TANGENT.id, Mesh::ATTRIBUTE_TANGENT.format),
-        ]);
-    let indexed = mesh.indices().is_some();
-    triangle_list && vertex_attributes && indexed
+/// Tail of InstanceGeometryIds in bindings.wesl. The low four bits select
+/// packed position, normal, UV and tangent. Bit 4 means the tangent is
+/// stored in position.w. The upper bits hold the word stride.
+#[derive(Clone, Copy, Default, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+#[repr(C)]
+pub(super) struct VertexLayout {
+    descriptor: u32,
+    uv_min: [f32; 2],
+    center: [f32; 3],
+    uv_width: f32,
+    half_extents: [f32; 3],
+    uv_height: f32,
+}
+
+impl VertexLayout {
+    fn from_mesh(mesh: &Mesh) -> Option<Self> {
+        if mesh.primitive_topology() != PrimitiveTopology::TriangleList || mesh.indices().is_none()
+        {
+            return None;
+        }
+        let mut attrs = mesh.attributes();
+        let mut layout = Self::default();
+        let angle = mesh
+            .attribute_compression()
+            .contains(MeshAttributeCompressionFlags::PACKED_TANGENT_ANGLE);
+        for (flag, expected, packed) in [
+            (1, Mesh::ATTRIBUTE_POSITION, VertexFormat::Snorm16x4),
+            (2, Mesh::ATTRIBUTE_NORMAL, VertexFormat::Snorm16x2),
+            (4, Mesh::ATTRIBUTE_UV_0, VertexFormat::Unorm16x2),
+            (8, Mesh::ATTRIBUTE_TANGENT, VertexFormat::Snorm16x2),
+        ] {
+            if angle && expected.id == Mesh::ATTRIBUTE_TANGENT.id {
+                if layout.descriptor & 3 != 3 {
+                    return None;
+                }
+                layout.descriptor |= 16;
+                continue;
+            }
+            let (attr, _) = attrs.next()?;
+            if attr.id != expected.id {
+                return None;
+            }
+            if attr.format == packed {
+                layout.descriptor |= flag;
+            } else if attr.format != expected.format {
+                return None;
+            }
+        }
+        if attrs.next().is_some() {
+            return None;
+        }
+        layout.descriptor |= (mesh.get_vertex_size() as u32 / 4) << 5;
+        if layout.descriptor & 1 != 0 {
+            let bounds = mesh.final_aabb?;
+            layout.center = ((bounds.min + bounds.max) * 0.5).to_array();
+            layout.half_extents = ((bounds.max - bounds.min) * 0.5).to_array();
+        }
+        if layout.descriptor & 4 != 0 {
+            let uv = mesh.final_uv_ranges[0]?;
+            layout.uv_min = uv.min.to_array();
+            [layout.uv_width, layout.uv_height] = (uv.max - uv.min).to_array();
+        }
+        Some(layout)
+    }
+}
+
+#[derive(Clone)]
+struct BuildPositions {
+    buffer: Buffer,
+    first: u32,
+    count: u32,
+    stride: u64,
+    format: VertexFormat,
+    transform: Option<Buffer>,
+}
+
+impl BuildPositions {
+    fn new(
+        mesh: &Mesh,
+        layout: VertexLayout,
+        slice: &MeshBufferSlice,
+        device: &RenderDevice,
+    ) -> Self {
+        let mut input = Self {
+            buffer: slice.buffer.clone(),
+            first: slice.range.start,
+            count: slice.range.len() as u32,
+            stride: mesh.get_vertex_size(),
+            format: VertexFormat::Float32x3,
+            transform: None,
+        };
+        let Some(VertexAttributeValues::Snorm16x4(values)) =
+            mesh.attribute(Mesh::ATTRIBUTE_POSITION)
+        else {
+            return input;
+        };
+        let c = Vec3A::from_array(layout.center);
+        let h = Vec3A::from_array(layout.half_extents);
+        // Apply the same scale and bias as the vertex shader during construction.
+        // BLAS transforms must be invertible, including for flat meshes.
+        if device
+            .features()
+            .contains(WgpuFeatures::EXTENDED_ACCELERATION_STRUCTURE_VERTEX_FORMATS)
+            && h.min_element() > 0.0
+        {
+            input.format = VertexFormat::Snorm16x4;
+            input.transform = Some(device.create_buffer_with_data(&BufferInitDescriptor {
+                label: Some("solari_blas_decode_transform"),
+                contents: bytemuck::cast_slice(&[
+                    h.x, 0., 0., c.x, 0., h.y, 0., c.y, 0., 0., h.z, c.z,
+                ]),
+                usage: BufferUsages::BLAS_INPUT,
+            }));
+        } else {
+            // Only the build needs a temporary float position stream. Ray hits
+            // continue to fetch the original compressed vertex slab.
+            let positions: Vec<_> = values
+                .iter()
+                .map(|&[x, y, z, _]| {
+                    let v = Vec3A::new(x as f32, y as f32, z as f32);
+                    (c + h * (v / 32767.0).max(Vec3A::NEG_ONE)).to_array()
+                })
+                .collect();
+            input.buffer = device.create_buffer_with_data(&BufferInitDescriptor {
+                label: Some("solari_blas_decoded_positions"),
+                contents: bytemuck::cast_slice(&positions),
+                usage: BufferUsages::BLAS_INPUT,
+            });
+            input.first = 0;
+            input.stride = 12;
+        }
+        input
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bevy_mesh::{Indices, MeshCompressionArgs};
+
+    fn triangle() -> Mesh {
+        Mesh::new(PrimitiveTopology::TriangleList, Default::default())
+            .with_inserted_attribute(
+                Mesh::ATTRIBUTE_POSITION,
+                vec![[-3., 0., 2.], [5., 4., 2.], [1., 1., 8.]],
+            )
+            .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, vec![[0., 0., 1.]; 3])
+            .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, vec![[-1., 2.], [3., 2.], [1., 5.]])
+            .with_inserted_attribute(Mesh::ATTRIBUTE_TANGENT, vec![[1., 0., 0., -1.]; 3])
+            .with_inserted_indices(Indices::U32(vec![0, 1, 2]))
+    }
+
+    #[test]
+    fn ray_vertex_layout_matches_interleaved_words() {
+        for flags in 0..16 {
+            let mut mesh = triangle();
+            if flags & 1 != 0 {
+                mesh.compress_positions().unwrap();
+            }
+            if flags & 2 != 0 {
+                mesh.compress_normals().unwrap();
+            }
+            if flags & 4 != 0 {
+                mesh.compress_uv0().unwrap();
+            }
+            if flags & 8 != 0 {
+                mesh.compress_tangents().unwrap();
+            }
+            let layout = VertexLayout::from_mesh(&mesh).unwrap();
+            assert_eq!(layout.descriptor & 15, flags);
+            let stride = (layout.descriptor >> 5) as usize * 4;
+            assert_eq!(stride * 3, mesh.create_packed_vertex_buffer_data().len());
+            if flags & 1 != 0 {
+                assert_eq!(layout.center, [1., 2., 5.]);
+                assert_eq!(layout.half_extents, [4., 2., 3.]);
+            }
+            if flags & 4 != 0 {
+                assert_eq!(layout.uv_min, [-1., 2.]);
+                assert_eq!([layout.uv_width, layout.uv_height], [4., 3.]);
+            }
+        }
+    }
+
+    #[test]
+    fn ray_vertex_layout_accepts_tangent_in_position() {
+        let mut mesh = triangle();
+        let mut args = MeshCompressionArgs::regular();
+        args.compress_attributes |= MeshAttributeCompressionFlags::PACKED_TANGENT_ANGLE;
+        mesh.compress_mesh(&args).unwrap();
+        assert!(!mesh.contains_attribute(Mesh::ATTRIBUTE_TANGENT));
+        assert_eq!(
+            VertexLayout::from_mesh(&mesh).unwrap().descriptor,
+            (4 << 5) | 23
+        );
+        let mut missing = triangle();
+        missing.remove_attribute(Mesh::ATTRIBUTE_TANGENT);
+        assert!(VertexLayout::from_mesh(&missing).is_none());
+    }
+
+    #[test]
+    fn ray_vertex_layout_requires_decode_bounds() {
+        let mut mesh = triangle();
+        mesh.compress_mesh(&MeshCompressionArgs::regular()).unwrap();
+        assert_eq!(
+            VertexLayout::from_mesh(&mesh).unwrap().descriptor,
+            (5 << 5) | 15
+        );
+        let bounds = mesh.final_aabb.take();
+        assert!(VertexLayout::from_mesh(&mesh).is_none());
+        mesh.final_aabb = bounds;
+        mesh.final_uv_ranges[0] = None;
+        assert!(VertexLayout::from_mesh(&mesh).is_none());
+    }
 }

@@ -34,7 +34,9 @@ use derive_more::derive::From;
 /// The mesh used in this component must declare the BLAS its material needs in
 /// [`Mesh::raytracing`],
 /// use the following set of vertex attributes: `{POSITION, NORMAL, UV_0, TANGENT}`, use [`bevy_mesh::PrimitiveTopology::TriangleList`],
-/// and be indexed.
+/// and be indexed. These attributes can be individually compressed with
+/// [`Mesh::compress_mesh`], including tangents stored in the fourth component
+/// of packed positions. Keep the position and UV bounds produced by compression.
 #[derive(
     Component, FromTemplate, Clone, Debug, Default, Deref, DerefMut, Reflect, PartialEq, Eq, From,
 )]

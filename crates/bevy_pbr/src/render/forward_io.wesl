@@ -40,7 +40,7 @@ struct Vertex {
     @location(3) uv_b: vec2<f32>,
     @if(VERTEX_TANGENTS && VERTEX_TANGENTS_COMPRESSED)
     @location(4) compressed_tangent: vec2<f32>,
-    @if(VERTEX_TANGENTS && !VERTEX_TANGENTS_COMPRESSED)
+    @if(VERTEX_TANGENTS && !VERTEX_TANGENTS_COMPRESSED && !VERTEX_PACKED_TANGENT_ANGLE)
     @location(4) tangent: vec4<f32>,
     @if(VERTEX_COLORS)
     @location(5) color: vec4<f32>,
@@ -82,8 +82,10 @@ fn decompress_vertex(vertex_in: Vertex, instance_index: u32) -> UncompressedVert
     uncompressed_vertex.uv_b = vertex_in.uv_b;
 @if(VERTEX_TANGENTS && VERTEX_TANGENTS_COMPRESSED)
     uncompressed_vertex.tangent = bevy_render::utils::decompress_vertex_tangent(vertex_in.compressed_tangent);
-@if(VERTEX_TANGENTS && !VERTEX_TANGENTS_COMPRESSED)
+@if(VERTEX_TANGENTS && !VERTEX_TANGENTS_COMPRESSED && !VERTEX_PACKED_TANGENT_ANGLE)
     uncompressed_vertex.tangent = vertex_in.tangent;
+@if(VERTEX_PACKED_TANGENT_ANGLE)
+    uncompressed_vertex.tangent = bevy_render::utils::decode_tangent_angle(vertex_in.compressed_position.w, uncompressed_vertex.normal);
 @if(VERTEX_COLORS)
     uncompressed_vertex.color = vertex_in.color;
 @if(SKINNED) {

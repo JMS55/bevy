@@ -99,7 +99,7 @@ impl CompressedImageSaverCtt {
             } else {
                 MipmapFilter::Lanczos3
             },
-            mipmap_alpha_cutoff: None,
+            mipmap_alpha_cutoff: settings.mipmap_alpha_cutoff,
         };
 
         let compressed_bytes = convert_and_encode(ctt_image, settings, Container::ktx2_zstd(0))

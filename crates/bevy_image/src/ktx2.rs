@@ -341,7 +341,7 @@ pub fn get_transcoded_formats(
             }
         }
         // NOTE: Rgba16Float should be transcoded to BC6H/ASTC_HDR. Neither are supported by
-        // basis-universal, nor is ASTC_HDR supported by wgpu
+        // basis-universal
         TextureChannelLayout::Rgb | TextureChannelLayout::Rgba => {
             // NOTE: UASTC can be losslessly transcoded to ASTC4x4 and ASTC uses the same
             // space as BC7 (128-bits per 4x4 texel block) so prefer ASTC over BC for

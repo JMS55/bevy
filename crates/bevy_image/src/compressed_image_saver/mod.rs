@@ -94,16 +94,33 @@ use wgpu_types::TextureFormat;
 /// All 14 `ASTC` block sizes are supported: `4x4`, `5x4`, `5x5`, `6x5`, `6x6`, `8x5`,
 /// `8x6`, `8x8`, `10x5`, `10x6`, `10x8`, `10x10`, `12x10`, `12x12`.
 ///
+/// The format table above changes as follows:
+///
+/// | Input channels | Output format |
+/// |---|---|
+/// | 1-channel, 2-channel, and 4-channel LDR, and normal maps | `ASTC` LDR |
+/// | 16-bit / packed-float HDR | `ASTC` HDR |
+/// | 1-channel and 2-channel snorm | Uncompressed KTX2 (passthrough), as `ASTC` has no snorm variant |
+///
+/// `ASTC` HDR textures only load on GPUs with [`CompressedImageFormats::ASTC_HDR`], which many
+/// GPUs that support `ASTC` LDR lack.
+///
+/// [`CompressedImageFormats::ASTC_HDR`]: crate::CompressedImageFormats::ASTC_HDR
+///
 /// # Mipmap generation
 ///
 /// Both backends generate a full mip chain automatically when processing the image. This prevents
 /// aliasing when textures are viewed at a distance, and increases GPU cache hits, improving
 /// rendering performance. This can be disabled per-texture via [`CompressedImageSaverSettings::generate_mipmaps`].
 ///
+/// For base color textures of alpha-masked materials, set
+/// [`CompressedImageSaverSettings::mipmap_alpha_cutoff`] to keep their coverage in the mip chain
+/// (`compressed_image_saver` only).
+///
 /// # Settings
 ///
 /// Per-texture behavior is configured via [`CompressedImageSaverSettings`] (`is_normal_map`,
-/// `input_alpha_mode`, `output_alpha_mode`, `generate_mipmaps`). The defaults are tuned for color textures; you
+/// `input_alpha_mode`, `output_alpha_mode`, `generate_mipmaps`, `mipmap_alpha_cutoff`). The defaults are tuned for color textures; you
 /// **must** review these for every texture you compress — `is_normal_map` must be set to true
 /// for normal maps, and the wrong alpha mode produces colored fringes at transparent
 /// edges. See the field docs for details.
@@ -177,6 +194,29 @@ pub struct CompressedImageSaverSettings {
     /// Defaults to `true`. Mipmaps prevent aliasing when textures are minified and improve GPU
     /// cache locality, so they are almost always wanted for material textures.
     pub generate_mipmaps: bool,
+    /// For base color textures of alpha-masked materials: the material's alpha cutoff, to keep
+    /// the texture's coverage in generated mipmaps.
+    ///
+    /// Set this to the same value as the `bevy_material::AlphaMode::Mask` cutoff (or a glTF
+    /// material's `alphaCutoff`) of the materials using this texture. Alpha-masked textures are
+    /// cutouts: foliage, grass and hair cards most often, but also fences, grates, chain-link
+    /// and cut-out signs or lettering.
+    ///
+    /// Filtered mipmaps average thin opaque features into partial alpha under the cutoff, so
+    /// alpha-masked geometry thins out and vanishes with distance. When set, each generated mip's
+    /// alpha is scaled so the share of it passing the cutoff matches the base level's. "Passing"
+    /// depends on the cutoff, so a value that doesn't match the material's makes distant
+    /// geometry too thick or too thin, without any error.
+    ///
+    /// Leave this as `None` for alpha-blended textures (`AlphaMode::Blend`, `Premultiplied`,
+    /// `Add`, `Multiply`) and opaque ones: their alpha is an opacity, not a test, and scaling it
+    /// would change how blended surfaces look at a distance. A texture shared by alpha-masked
+    /// materials with different cutoffs can only match one of them.
+    ///
+    /// Must be in `(0, 1]`. Defaults to `None`. Ignored when `generate_mipmaps` is `false`, when
+    /// the input or output alpha mode is [`ImageCompressorAlphaMode::Opaque`], and by the
+    /// `compressed_image_saver_universal` backend.
+    pub mipmap_alpha_cutoff: Option<f32>,
 }
 
 impl Default for CompressedImageSaverSettings {
@@ -186,6 +226,7 @@ impl Default for CompressedImageSaverSettings {
             input_alpha_mode: ImageCompressorAlphaMode::Straight,
             output_alpha_mode: ImageCompressorAlphaMode::Premultiplied,
             generate_mipmaps: true,
+            mipmap_alpha_cutoff: None,
         }
     }
 }

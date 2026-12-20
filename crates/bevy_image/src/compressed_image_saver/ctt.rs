@@ -1,7 +1,7 @@
 use bevy_asset::{io::Writer, saver::SavedAsset, AssetPath, AsyncWriteExt};
 use ctt::{
-    convert, ColorSpace, Container, ConvertSettings, FormatDesc, ImageRef, MipmapFilter,
-    PipelineOutput, Quality, SurfaceRef, TextureKind,
+    convert_and_encode, ColorSpace, Container, ConvertSettings, FormatDesc, ImageRef, MipmapFilter,
+    Quality, SurfaceRef, TextureKind,
 };
 
 use super::{
@@ -87,7 +87,6 @@ impl CompressedImageSaverCtt {
 
         let settings = ConvertSettings {
             format: Some(output_format),
-            container: Container::ktx2_zstd(0),
             quality: Quality::default(),
             output_color_space: None,
             output_alpha: Some(bevy_to_ctt_alpha_mode(settings.output_alpha_mode)),
@@ -100,17 +99,13 @@ impl CompressedImageSaverCtt {
             } else {
                 MipmapFilter::Lanczos3
             },
+            mipmap_alpha_cutoff: settings.mipmap_alpha_cutoff,
         };
 
-        let output = convert(ctt_image, settings)
+        let compressed_bytes = convert_and_encode(ctt_image, settings, Container::ktx2_zstd(0))
             .map_err(|e| CompressedImageSaverError::CompressionFailed(Box::new(e)))?;
-        let PipelineOutput::Encoded(compressed_bytes) = &output else {
-            return Err(CompressedImageSaverError::CompressionFailed(
-                "Expected encoded output from ctt".into(),
-            ));
-        };
 
-        writer.write_all(compressed_bytes).await?;
+        writer.write_all(&compressed_bytes).await?;
 
         Ok(ImageLoaderSettings {
             format: ImageFormatSetting::Format(ImageFormat::Ktx2),

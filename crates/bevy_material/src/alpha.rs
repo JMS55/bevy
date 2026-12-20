@@ -18,6 +18,12 @@ pub enum AlphaMode {
     /// considers the color to be fully transparent (alpha is set to 0.0).
     /// If it is equal to or above the threshold,
     /// considers the color to be fully opaque (alpha is set to 1.0).
+    ///
+    /// Plain mipmaps average thin opaque features (foliage, fences) into alpha below the
+    /// threshold, so masked surfaces thin out with distance. When the base color texture is
+    /// compressed by `bevy_image::CompressedImageSaver`, set its
+    /// `CompressedImageSaverSettings::mipmap_alpha_cutoff` to this same threshold to keep the
+    /// texture's coverage in its mipmaps.
     Mask(f32),
     /// The base color alpha value defines the opacity of the color.
     /// Standard alpha-blending is used to blend the fragment's color

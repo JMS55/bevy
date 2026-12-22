@@ -296,7 +296,9 @@ impl MeshCompressionArgs {
         }
     }
 
-    /// Compression with all attributes compressed and with colors quantized to unorm8 and joint weights quantized to unorm16.
+    /// Compress positions, normals, tangents and UVs, quantize colors to unorm8
+    /// and joint weights to unorm16. Tangents remain a separate attribute unless
+    /// [`MeshAttributeCompressionFlags::PACKED_TANGENT_ANGLE`] is requested.
     pub fn regular() -> Self {
         Self {
             compress_indices: true,
@@ -309,14 +311,15 @@ impl MeshCompressionArgs {
                 ),
             ])
                 .into(),
-            compress_attributes: MeshAttributeCompressionFlags::all(),
+            compress_attributes: MeshAttributeCompressionFlags::all()
+                - MeshAttributeCompressionFlags::PACKED_TANGENT_ANGLE,
         }
     }
 }
 
 bitflags::bitflags! {
     /// If the corresponding attribute compression is enabled:
-    /// - Position will be Snorm16x4 relative to the mesh's AABB. The w component is unused.
+    /// - Position will be Snorm16x4 relative to the mesh's AABB. The w component is unused unless packing tangent angles.
     /// - Normal and tangent will be Snorm16x2 with octahedral encoding, using [`octahedral_encode_signed`] and [`octahedral_encode_tangent`].
     /// - UV0 and UV1 will be Unorm16x2. UVs are remapped based on their min/max values so they can go beyond [0, 1], though a larger range will reduce precision.
     ///
@@ -333,6 +336,14 @@ bitflags::bitflags! {
         const COMPRESS_TANGENT = 1 << 2;
         const COMPRESS_UV0 = 1 << 3;
         const COMPRESS_UV1 = 1 << 4;
+        /// When also compressing positions, normals and tangents, store the
+        /// tangent angle and handedness in the fourth position component, and
+        /// remove the separate tangent attribute.
+        ///
+        /// The angle is measured around the normal, so tangents that are not
+        /// perpendicular to their normal are projected to be. Without compressed
+        /// positions and normals, tangents remain a separate attribute.
+        const PACKED_TANGENT_ANGLE = 1 << 5;
     }
 }
 
@@ -1187,6 +1198,62 @@ impl Mesh {
         Ok(self)
     }
 
+    /// Compression applied to the stored vertex attributes.
+    pub fn attribute_compression(&self) -> MeshAttributeCompressionFlags {
+        self.attribute_compression
+    }
+
+    // Returns false without changing the mesh if it lacks compressed positions,
+    // compressed normals or uncompressed tangents. This depends only on the
+    // attribute formats, never on their values, so that meshes compressed with
+    // the same arguments share a layout.
+    fn try_pack_tangent_angles(&mut self) -> bool {
+        let (
+            Some(VertexAttributeValues::Snorm16x4(positions)),
+            Some(VertexAttributeValues::Snorm16x2(normals)),
+            Some(VertexAttributeValues::Float32x4(tangents)),
+        ) = (
+            self.attribute(Self::ATTRIBUTE_POSITION),
+            self.attribute(Self::ATTRIBUTE_NORMAL),
+            self.attribute(Self::ATTRIBUTE_TANGENT),
+        )
+        else {
+            return false;
+        };
+        if positions.len() != normals.len()
+            || normals.len() != tangents.len()
+            || !self.attribute_compression.contains(
+                MeshAttributeCompressionFlags::COMPRESS_POSITION
+                    | MeshAttributeCompressionFlags::COMPRESS_NORMAL,
+            )
+        {
+            return false;
+        }
+        let angles: Vec<i16> = normals
+            .iter()
+            .zip(tangents)
+            .map(|(&encoded, &tangent)| {
+                // Use the same decoded normal as the shader. Even tiny errors near
+                // the equator can change the hemisphere of the reference frame.
+                let normal = crate::octahedral_decode_signed(
+                    Vec2::new(encoded[0] as f32, encoded[1] as f32) / 32767.0,
+                );
+                crate::vertex::encode_tangent_angle(normal, tangent.into())
+            })
+            .collect();
+        let Some(VertexAttributeValues::Snorm16x4(positions)) =
+            self.attribute_mut(Self::ATTRIBUTE_POSITION)
+        else {
+            unreachable!()
+        };
+        for (position, angle) in positions.iter_mut().zip(angles) {
+            position[3] = angle;
+        }
+        self.remove_attribute(Self::ATTRIBUTE_TANGENT);
+        self.attribute_compression |= MeshAttributeCompressionFlags::PACKED_TANGENT_ANGLE;
+        true
+    }
+
     /// Compress tangents and apply [`MeshAttributeCompressionFlags::COMPRESS_TANGENT`].
     /// See [`MeshAttributeCompressionFlags`] for the details.
     ///
@@ -1318,6 +1385,10 @@ impl Mesh {
         if args
             .compress_attributes
             .contains(MeshAttributeCompressionFlags::COMPRESS_TANGENT)
+            && !(args
+                .compress_attributes
+                .contains(MeshAttributeCompressionFlags::PACKED_TANGENT_ANGLE)
+                && self.try_pack_tangent_angles())
         {
             push_error_ignore_missing_attribute(self.compress_tangents());
         }
@@ -3709,6 +3780,115 @@ mod tests {
         };
         assert_eq!(&positions, new_positions);
         assert_eq!(&uvs, new_uvs);
+    }
+
+    #[test]
+    fn packed_tangent_angles_use_the_quantized_normal() {
+        use crate::{MeshAttributeCompressionFlags as Flags, MeshCompressionArgs};
+        let mut args = MeshCompressionArgs::regular();
+        assert!(!args
+            .compress_attributes
+            .contains(Flags::PACKED_TANGENT_ANGLE));
+        args.compress_attributes |= Flags::PACKED_TANGENT_ANGLE;
+        // This normal crosses the equator after octahedral quantization.
+        let n = Vec3::new(1., 0., -1e-7).normalize();
+        let mut packed = Mesh::new(PrimitiveTopology::TriangleList, Default::default())
+            .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, vec![[0., 0., 0.], [1., 2., 3.]])
+            .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, vec![n.to_array(); 2])
+            .with_inserted_attribute(
+                Mesh::ATTRIBUTE_TANGENT,
+                vec![[0., 1., 0., 1.], [0., 1., 0., -1.]],
+            );
+        packed.compress_mesh(&args).unwrap();
+        assert!(packed
+            .attribute_compression()
+            .contains(Flags::PACKED_TANGENT_ANGLE));
+        assert!(!packed.contains_attribute(Mesh::ATTRIBUTE_TANGENT));
+        let Some(VertexAttributeValues::Snorm16x4(p)) = packed.attribute(Mesh::ATTRIBUTE_POSITION)
+        else {
+            panic!()
+        };
+        assert_eq!([p[0][3], p[1][3]], [i16::MAX, -i16::MAX]);
+    }
+
+    #[test]
+    fn packed_tangent_angles_accept_any_tangent() {
+        use crate::{MeshAttributeCompressionFlags as Flags, MeshCompressionArgs};
+        let mut args = MeshCompressionArgs::regular();
+        args.compress_attributes |= Flags::PACKED_TANGENT_ANGLE;
+        let pack = |normal: Vec3, tangents: Vec<[f32; 4]>, args: &MeshCompressionArgs| {
+            let count = tangents.len();
+            let mut mesh = Mesh::new(PrimitiveTopology::TriangleList, Default::default())
+                .with_inserted_attribute(
+                    Mesh::ATTRIBUTE_POSITION,
+                    (0..count).map(|i| [i as f32; 3]).collect::<Vec<_>>(),
+                )
+                .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, vec![normal.to_array(); count])
+                .with_inserted_attribute(Mesh::ATTRIBUTE_TANGENT, tangents);
+            mesh.compress_mesh(args).unwrap();
+            mesh
+        };
+        let turns = |mesh: &Mesh| {
+            assert!(mesh
+                .attribute_compression()
+                .contains(Flags::PACKED_TANGENT_ANGLE));
+            assert!(!mesh.contains_attribute(Mesh::ATTRIBUTE_TANGENT));
+            let Some(VertexAttributeValues::Snorm16x4(positions)) =
+                mesh.attribute(Mesh::ATTRIBUTE_POSITION)
+            else {
+                panic!()
+            };
+            positions.iter().map(|p| p[3]).collect::<Vec<_>>()
+        };
+
+        // Skewed tangents encode the same angle as their projection.
+        let skewed = turns(&pack(
+            Vec3::Z,
+            vec![
+                [0.6, 0.0, 0.8, 1.0],
+                [1.0, 0.0, 0.0, 1.0],
+                [0.0, 0.6, -0.8, -1.0],
+                [0.0, 1.0, 0.0, -1.0],
+            ],
+            &args,
+        ));
+        assert_eq!(skewed[0], skewed[1]);
+        assert_eq!(skewed[2], skewed[3]);
+        assert!(skewed[0] > 0 && skewed[2] < 0);
+
+        // Zero-length, parallel and non-finite tangents have no usable direction,
+        // but must still preserve the handedness, which zero cannot represent.
+        for normal in [Vec3::X, Vec3::NEG_X, Vec3::Z, Vec3::NEG_Z] {
+            let n = normal.to_array();
+            let turns = turns(&pack(
+                normal,
+                vec![
+                    [0.0, 0.0, 0.0, 0.0],
+                    [0.0, 0.0, 0.0, 1.0],
+                    [0.0, 0.0, 0.0, -1.0],
+                    [n[0], n[1], n[2], 1.0],
+                    [n[0], n[1], n[2], -1.0],
+                    [f32::NAN, 0.0, 0.0, -1.0],
+                ],
+                &args,
+            ));
+            assert!(turns[0] > 0 && turns[1] > 0 && turns[3] > 0);
+            assert!(turns[2] < 0 && turns[4] < 0 && turns[5] < 0);
+        }
+
+        // The angle needs the fourth position component and the quantized normal.
+        for missing in [Flags::COMPRESS_POSITION, Flags::COMPRESS_NORMAL] {
+            let mut args = args.clone();
+            args.compress_attributes -= missing;
+            let mesh = pack(Vec3::Z, vec![[1.0, 0.0, 0.0, 1.0]; 2], &args);
+            assert!(!mesh
+                .attribute_compression()
+                .contains(Flags::PACKED_TANGENT_ANGLE));
+            assert!(matches!(
+                mesh.attribute(Mesh::ATTRIBUTE_TANGENT),
+                Some(VertexAttributeValues::Snorm16x2(_))
+            ));
+        }
     }
 
     #[test]

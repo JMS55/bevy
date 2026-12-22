@@ -39,7 +39,14 @@ pub struct GpuInstanceGeometryIds {
     index_buffer_id: u32,
     index_buffer_offset: u32,
     triangle_count: u32,
+    layout: crate::scene::blas::VertexLayout,
 }
+
+// Match the storage array stride and layout tail in bindings.wesl.
+const _: () = {
+    assert!(core::mem::offset_of!(GpuInstanceGeometryIds, layout) == 20);
+    assert!(size_of::<GpuInstanceGeometryIds>() == 64);
+};
 
 /// Set in `index_buffer_offset` when the indices are 16-bit.
 const INDEX_BUFFER_FLAG_U16: u32 = 1 << 31;
@@ -408,6 +415,7 @@ impl InstanceState {
                 index_buffer_id,
                 index_buffer_offset: index_slice.range.start | index_format_flag,
                 triangle_count,
+                layout: inputs.blas_manager.layout(instance.mesh),
             },
         );
         self.material_ids.grow_and_set(slot, material_slot);

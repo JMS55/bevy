@@ -11,6 +11,16 @@ fn decompress_vertex_tangent(compressed_tangent: vec2<f32>) -> vec4<f32> {
     return octahedral_decode_tangent(compressed_tangent);
 }
 
+// Matches bevy_mesh::vertex::encode_tangent_angle. The normal must
+// already be decoded. The sign of the angle is the tangent handedness.
+fn decode_tangent_angle(turn: f32, n: vec3<f32>) -> vec4<f32> {
+    let hemisphere = select(1.0, -1.0, n.z < -1e-6);
+    let a = -1.0 / (hemisphere + n.z);
+    let axis = vec3(n.x * n.y * a, hemisphere + n.y * n.y * a, -n.y);
+    let angle = abs(turn) * 6.283185307179586;
+    return vec4(axis * cos(angle) + cross(n, axis) * sin(angle), sign(turn));
+}
+
 fn decompress_vertex_uv(compressed_uv: vec2<f32>, uv_min_and_extents: vec4<f32>) -> vec2<f32> {
     return uv_min_and_extents.xy + uv_min_and_extents.zw * compressed_uv;
 }

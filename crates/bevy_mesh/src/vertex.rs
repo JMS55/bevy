@@ -1,7 +1,7 @@
 use alloc::sync::Arc;
 use bevy_derive::EnumVariantMeta;
 use bevy_ecs::resource::Resource;
-use bevy_math::{vec2, Vec2, Vec3, Vec3A, Vec3Swizzles};
+use bevy_math::{vec2, Vec2, Vec3, Vec3A, Vec3Swizzles, Vec4};
 #[cfg(feature = "serialize")]
 use bevy_platform::collections::HashMap;
 use bevy_platform::collections::HashSet;
@@ -1194,6 +1194,34 @@ pub fn octahedral_encode_signed(v: Vec3) -> Vec2 {
         n.xy()
     } else {
         octahedral_wrap
+    }
+}
+
+// Reference frame and signed angle match bevy_render::utils::decode_tangent_angle.
+// Based on the tangent packing proposal in bevyengine/bevy#24616.
+//
+// An angle cannot represent a component along the normal, so this projects the
+// tangent onto the plane perpendicular to the normal. Tangents with no direction
+// in that plane encode an arbitrary one. MikkTSpace leaves zero-length tangents
+// where opposing tangents cancel out and on vertices that no triangle uses, and
+// (1, 0, 0) on triangles with degenerate UVs, which may be parallel to the normal.
+pub(crate) fn encode_tangent_angle(n: Vec3, tangent: Vec4) -> i16 {
+    let t = tangent.truncate().normalize_or_zero();
+    // Keep CPU and GPU on the same side when octahedral decoding rounds
+    // the equator to a tiny negative value.
+    let sign = if n.z < -1e-6 { -1.0 } else { 1.0 };
+    let a = -1.0 / (sign + n.z);
+    let axis = Vec3::new(n.x * n.y * a, sign + n.y * n.y * a, -n.y);
+    let turn = bevy_math::ops::atan2(t.dot(n.cross(axis)), t.dot(axis)) / core::f32::consts::TAU;
+    // A full turn is equivalent to zero and leaves the sign unambiguous.
+    let angle = if turn <= 0.0 { turn + 1.0 } else { turn };
+    let packed = arr_f32_to_snorm16([angle])[0];
+    let magnitude = if packed == 0 { i16::MAX } else { packed };
+    // The sign encodes the bitangent orientation.
+    if tangent.w < 0.0 {
+        -magnitude
+    } else {
+        magnitude
     }
 }
 

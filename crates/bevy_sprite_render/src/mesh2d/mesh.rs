@@ -789,6 +789,13 @@ impl SpecializedMeshPipeline for Mesh2dPipeline {
                 shader_defs.push("VERTEX_TANGENTS_COMPRESSED".into());
             }
             vertex_attributes.push(Mesh::ATTRIBUTE_TANGENT.at_shader_location(3));
+        } else if layout
+            .0
+            .get_attribute_compression()
+            .contains(MeshAttributeCompressionFlags::PACKED_TANGENT_ANGLE)
+        {
+            shader_defs.push("VERTEX_TANGENTS".into());
+            shader_defs.push("VERTEX_PACKED_TANGENT_ANGLE".into());
         }
 
         if layout.0.contains(Mesh::ATTRIBUTE_COLOR) {

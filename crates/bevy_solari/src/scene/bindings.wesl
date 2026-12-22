@@ -11,19 +11,20 @@ struct InstanceGeometryIds {
     index_buffer_id: u32,
     index_buffer_offset: u32,
     triangle_count: u32,
+    // VertexLayout in blas.rs, starting at byte 20.
+    vertex_descriptor: u32,
+    uv_min: vec2<f32>,
+    center: vec3<f32>,
+    uv_width: f32,
+    half_extents: vec3<f32>,
+    uv_height: f32,
 }
 
 const INDEX_BUFFER_FLAG_U16 = 1u << 31u;
 
-struct VertexBuffer { vertices: array<PackedVertex> }
+struct VertexBuffer { vertices: array<u32> }
 
 struct IndexBuffer { indices: array<u32> }
-
-struct PackedVertex {
-    a: vec4<f32>,
-    b: vec4<f32>,
-    tangent: vec4<f32>,
-}
 
 struct Vertex {
     position: vec3<f32>,
@@ -32,13 +33,46 @@ struct Vertex {
     tangent: vec4<f32>,
 }
 
-fn unpack_vertex(packed: PackedVertex) -> Vertex {
-    var vertex: Vertex;
-    vertex.position = packed.a.xyz;
-    vertex.normal = vec3(packed.a.w, packed.b.xy);
-    vertex.uv = packed.b.zw;
-    vertex.tangent = packed.tangent;
-    return vertex;
+// The mesh allocator interleaves attributes in ID order, in whole words.
+// Test formats individually so a slab can contain partially packed meshes.
+fn load_vertex(g: InstanceGeometryIds, index: u32) -> Vertex {
+    let words = &vertex_buffers[g.vertex_buffer_id].vertices;
+    let layout_bits = g.vertex_descriptor;
+    var i = index * (layout_bits >> 5u);
+    var v: Vertex;
+    var tangent_turn = 0.0;
+    if (layout_bits & 1u) != 0u {
+        let pos = vec4(unpack2x16snorm((*words)[i]), unpack2x16snorm((*words)[i + 1u]));
+        tangent_turn = pos.w;
+        v.position = bevy_render::utils::decompress_vertex_position(pos, g.center, g.half_extents);
+        i += 2u;
+    } else {
+        v.position = bitcast<vec3<f32>>(vec3((*words)[i], (*words)[i + 1u], (*words)[i + 2u]));
+        i += 3u;
+    }
+    if (layout_bits & 2u) != 0u {
+        v.normal = bevy_render::utils::decompress_vertex_normal(unpack2x16snorm((*words)[i]));
+        i += 1u;
+    } else {
+        v.normal = bitcast<vec3<f32>>(vec3((*words)[i], (*words)[i + 1u], (*words)[i + 2u]));
+        i += 3u;
+    }
+    if (layout_bits & 4u) != 0u {
+        let bounds = vec4(g.uv_min, g.uv_width, g.uv_height);
+        v.uv = bevy_render::utils::decompress_vertex_uv(unpack2x16unorm((*words)[i]), bounds);
+        i += 1u;
+    } else {
+        v.uv = bitcast<vec2<f32>>(vec2((*words)[i], (*words)[i + 1u]));
+        i += 2u;
+    }
+    if (layout_bits & 16u) != 0u {
+        v.tangent = bevy_render::utils::decode_tangent_angle(tangent_turn, v.normal);
+    } else if (layout_bits & 8u) != 0u {
+        v.tangent = bevy_render::utils::decompress_vertex_tangent(unpack2x16snorm((*words)[i]));
+    } else {
+        v.tangent = bitcast<vec4<f32>>(vec4((*words)[i], (*words)[i + 1u], (*words)[i + 2u], (*words)[i + 3u]));
+    }
+    return v;
 }
 
 struct Material {
@@ -281,7 +315,6 @@ fn resolve_ray_hit_full(ray_hit: RayIntersection, wo: vec3<f32>, ray_cone_width:
 
 fn load_vertices(instance_geometry_ids: InstanceGeometryIds, triangle_id: u32) -> array<Vertex, 3> {
     let index_buffer = &index_buffers[instance_geometry_ids.index_buffer_id].indices;
-    let vertex_buffer = &vertex_buffers[instance_geometry_ids.vertex_buffer_id].vertices;
 
     let index_offset = instance_geometry_ids.index_buffer_offset;
     let indices_i = (triangle_id * 3u) + vec3(0u, 1u, 2u) + (index_offset & ~INDEX_BUFFER_FLAG_U16);
@@ -295,9 +328,9 @@ fn load_vertices(instance_geometry_ids: InstanceGeometryIds, triangle_id: u32) -
     indices += instance_geometry_ids.vertex_buffer_offset;
 
     return array<Vertex, 3>(
-        unpack_vertex((*vertex_buffer)[indices.x]),
-        unpack_vertex((*vertex_buffer)[indices.y]),
-        unpack_vertex((*vertex_buffer)[indices.z])
+        load_vertex(instance_geometry_ids, indices.x),
+        load_vertex(instance_geometry_ids, indices.y),
+        load_vertex(instance_geometry_ids, indices.z)
     );
 }
 

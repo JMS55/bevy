@@ -48,7 +48,7 @@ struct Vertex {
     @location(3) normal: vec3<f32>,
     @if(NORMAL_PREPASS_OR_DEFERRED_PREPASS && VERTEX_TANGENTS && VERTEX_TANGENTS_COMPRESSED)
     @location(4) compressed_tangent: vec2<f32>,
-    @if(NORMAL_PREPASS_OR_DEFERRED_PREPASS && VERTEX_TANGENTS && !VERTEX_TANGENTS_COMPRESSED)
+    @if(NORMAL_PREPASS_OR_DEFERRED_PREPASS && VERTEX_TANGENTS && !VERTEX_TANGENTS_COMPRESSED && !VERTEX_PACKED_TANGENT_ANGLE)
     @location(4) tangent: vec4<f32>,
 
     @if(SKINNED)
@@ -79,8 +79,10 @@ fn decompress_vertex(vertex_in: Vertex, instance_index: u32) -> UncompressedVert
     uncompressed_vertex.normal = vertex_in.normal;
 @if(NORMAL_PREPASS_OR_DEFERRED_PREPASS && VERTEX_TANGENTS && VERTEX_TANGENTS_COMPRESSED)
     uncompressed_vertex.tangent = bevy_render::utils::decompress_vertex_tangent(vertex_in.compressed_tangent);
-@if(NORMAL_PREPASS_OR_DEFERRED_PREPASS && VERTEX_TANGENTS && !VERTEX_TANGENTS_COMPRESSED)
+@if(NORMAL_PREPASS_OR_DEFERRED_PREPASS && VERTEX_TANGENTS && !VERTEX_TANGENTS_COMPRESSED && !VERTEX_PACKED_TANGENT_ANGLE)
     uncompressed_vertex.tangent = vertex_in.tangent;
+@if(VERTEX_PACKED_TANGENT_ANGLE)
+    uncompressed_vertex.tangent = bevy_render::utils::decode_tangent_angle(vertex_in.compressed_position.w, uncompressed_vertex.normal);
 @if(VERTEX_UVS_A && VERTEX_UVS_A_COMPRESSED) {
     let uv_min_and_extents_a = mesh_metadata.uv_channels_min_and_extents[0];
     uncompressed_vertex.uv = bevy_render::utils::decompress_vertex_uv(vertex_in.compressed_uv, uv_min_and_extents_a);

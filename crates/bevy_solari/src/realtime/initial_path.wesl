@@ -134,6 +134,11 @@ fn generate_initial_path(world_position: vec3<f32>, world_normal: vec3<f32>, mat
         let ray_hit = resolve_ray_hit_full(ray, -next_bounce.wi, ray_cone_at_hit.width);
         let p_brdf = next_bounce.pdf;
 
+        // Normal maps and smooth normals can send the ray into the surface, where it hits the same surface again.
+        // When that happens, the hit triangle lies right next to where the ray started, so stop the path.
+        let distance_to_hit_plane = dot(path.ray_origin - ray_hit.world_position, ray_hit.geometric_world_normal);
+        if abs(distance_to_hit_plane) < 2.0 * RAY_T_MIN { break; }
+
         // Update PSR state
         @if(DENOISER_GUIDE_BUFFERS)
         if !psr.finished {

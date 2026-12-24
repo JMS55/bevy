@@ -60,6 +60,9 @@ use bevy_utils::default;
 
 pub mod experimental;
 
+/// The maximum width and height of a texture that `downsample.wesl` can generate mips for.
+pub const MAX_DOWNSAMPLE_SIZE: u32 = 4096;
+
 /// A resource that stores the shaders that perform downsampling.
 #[derive(Clone, Resource)]
 pub struct DownsampleShaders {
@@ -230,6 +233,8 @@ fn texture_format_shader_def(format: TextureFormat) -> Option<ShaderDefVal> {
 /// Therefore, you typically want to place images in this resource in a system
 /// that runs in the [`bevy_render::ExtractSchedule`] of the
 /// [`bevy_render::RenderApp`].
+///
+/// Images larger than [`MAX_DOWNSAMPLE_SIZE`] aren't supported.
 ///
 /// See `dynamic_mip_generation` for an example of usage.
 #[derive(Resource, Default, Deref, DerefMut)]
@@ -479,11 +484,8 @@ pub fn generate_mips_for_phase(
             let pass_span = diagnostics.pass_span(&mut compute_pass_2, "mip generation pass 2");
             compute_pass_2.set_pipeline(mip_generation_pipeline_pass_2);
             compute_pass_2.set_bind_group(0, &job_resources.downsampling_bind_group_pass_2, &[]);
-            compute_pass_2.dispatch_workgroups(
-                gpu_image.texture_descriptor.size.width.div_ceil(256),
-                gpu_image.texture_descriptor.size.height.div_ceil(256),
-                1,
-            );
+            // One workgroup covers the whole image, as images are at most `MAX_DOWNSAMPLE_SIZE` wide
+            compute_pass_2.dispatch_workgroups(1, 1, 1);
             pass_span.end(&mut compute_pass_2);
         }
     }
@@ -539,6 +541,16 @@ fn prepare_mip_generator_pipelines(
                     "Attempted to generate mips for texture {:?} with format {:?}, but no \
                      downsample shader was available for that texture format",
                     mip_generation_job, target_format
+                );
+                continue;
+            }
+
+            let size = gpu_image.texture_descriptor.size;
+            if size.width.max(size.height) > MAX_DOWNSAMPLE_SIZE {
+                error!(
+                    "Attempted to generate mips for texture {:?} with size {}x{}, but the \
+                     downsample shader only supports textures up to {MAX_DOWNSAMPLE_SIZE}x{MAX_DOWNSAMPLE_SIZE}",
+                    mip_generation_job, size.width, size.height
                 );
                 continue;
             }
@@ -723,7 +735,7 @@ fn create_downsampling_bind_groups(
         label: Some("mip generation input texture view, pass 2"),
         format: Some(gpu_image.texture.format()),
         dimension: Some(TextureViewDimension::D2),
-        base_mip_level: gpu_image.texture_descriptor.mip_level_count.min(6),
+        base_mip_level: (gpu_image.texture_descriptor.mip_level_count - 1).min(6),
         mip_level_count: Some(1),
         ..default()
     });

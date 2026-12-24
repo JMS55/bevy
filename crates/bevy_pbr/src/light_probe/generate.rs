@@ -15,16 +15,17 @@ use bevy_app::{App, Plugin, Update};
 use bevy_asset::{embedded_asset, load_embedded_asset, AssetServer, Assets, RenderAssetUsages};
 use bevy_core_pipeline::mip_generation::{
     self, DownsamplePass, DownsamplePipeline, DownsamplePipelineKey, DownsamplingConstants,
+    MAX_DOWNSAMPLE_SIZE,
 };
 use bevy_ecs::{
+    change_detection::{DetectChanges, Ref},
     component::Component,
     entity::Entity,
-    query::Without,
     resource::Resource,
     schedule::IntoScheduleConfigs,
     system::{Commands, Query, Res, ResMut},
 };
-use bevy_image::Image;
+use bevy_image::{Image, ImageSampler};
 use bevy_math::{Quat, UVec2, Vec2};
 use bevy_render::{
     diagnostic::RecordDiagnostics,
@@ -363,6 +364,12 @@ pub fn extract_generated_environment_map_entities(
         let diffuse_map = diffuse_map.unwrap();
         let specular_map = specular_map.unwrap();
 
+        // The source cubemap was replaced by one with a different size, and
+        // `generate_environment_map_light` hasn't created matching maps yet
+        if specular_map.texture_descriptor.size.width != env_map.texture_descriptor.size.width {
+            continue;
+        }
+
         let render_filtered_env_map = RenderEnvironmentMap {
             environment_map: env_map.clone(),
             diffuse_map: diffuse_map.clone(),
@@ -612,8 +619,7 @@ pub fn prepare_generated_environment_map_bind_groups(
         let mut radiance_bind_groups = Vec::with_capacity(num_mips);
 
         for mip in 0..num_mips {
-            // Calculate roughness from 0.0 (mip 0) to 0.889 (mip 8)
-            // We don't need roughness=1.0 as a mip level because it's handled by the separate diffuse irradiance map
+            // Calculate roughness from 0.0 (first mip) to 1.0 (last mip)
             let roughness = mip as f32 / (num_mips - 1) as f32;
             let sample_count = 32u32 * 2u32.pow((roughness * 4.0) as u32);
 
@@ -650,7 +656,6 @@ pub fn prepare_generated_environment_map_bind_groups(
         // Create irradiance bind group
         let irradiance_constants = FilteringConstants {
             mip_level: 0.0,
-            // 32 phi, 32 theta = 1024 samples total
             sample_count: 1024,
             roughness: 1.0,
             noise_size_bits,
@@ -836,10 +841,8 @@ pub fn downsampling_system(
             compute_pass.set_pipeline(downsample_second_pipeline);
             compute_pass.set_bind_group(0, &bind_groups.downsampling_second, &[]);
 
-            let tex_size = env_map_light.environment_map.texture_descriptor.size;
-            let wg_x = tex_size.width.div_ceil(256);
-            let wg_y = tex_size.height.div_ceil(256);
-            compute_pass.dispatch_workgroups(wg_x, wg_y, 6);
+            // One workgroup covers a whole face, as faces are at most `MAX_DOWNSAMPLE_SIZE` wide
+            compute_pass.dispatch_workgroups(1, 1, 6);
 
             pass_span.end(&mut compute_pass);
         }
@@ -921,13 +924,27 @@ pub fn filtering_system(
     }
 }
 
-/// System that generates an `EnvironmentMapLight` component based on the `GeneratedEnvironmentMapLight` component
+/// System that generates an `EnvironmentMapLight` component based on the `GeneratedEnvironmentMapLight` component,
+/// and keeps it up to date when the `GeneratedEnvironmentMapLight` changes
 pub fn generate_environment_map_light(
     mut commands: Commands,
     mut images: ResMut<Assets<Image>>,
-    query: Query<(Entity, &GeneratedEnvironmentMapLight), Without<EnvironmentMapLight>>,
+    mut query: Query<(
+        Entity,
+        Ref<GeneratedEnvironmentMapLight>,
+        Option<&mut EnvironmentMapLight>,
+    )>,
 ) {
-    for (entity, filtered_env_map) in &query {
+    for (entity, filtered_env_map, mut env_map_light) in &mut query {
+        if let Some(env_map_light) = &mut env_map_light
+            && filtered_env_map.is_changed()
+        {
+            env_map_light.intensity = filtered_env_map.intensity;
+            env_map_light.rotation = filtered_env_map.rotation;
+            env_map_light.affects_lightmapped_mesh_diffuse =
+                filtered_env_map.affects_lightmapped_mesh_diffuse;
+        }
+
         // Validate and fetch the source cubemap so we can size our targets correctly
         let Some(src_image) = images.get(&filtered_env_map.environment_map) else {
             // Texture not ready yet – try again next frame
@@ -936,13 +953,22 @@ pub fn generate_environment_map_light(
 
         let base_size = src_image.texture_descriptor.size.width;
 
-        // Sanity checks – square, power-of-two, ≤ 8192
+        // Keep the existing maps, unless the source cubemap was replaced by one with a different size
+        if let Some(env_map_light) = &env_map_light
+            && images
+                .get(&env_map_light.specular_map)
+                .is_some_and(|specular| specular.texture_descriptor.size.width == base_size)
+        {
+            continue;
+        }
+
+        // Sanity checks – square, power-of-two, ≤ `MAX_DOWNSAMPLE_SIZE`
         if src_image.texture_descriptor.size.height != base_size
             || !base_size.is_power_of_two()
-            || base_size > 8192
+            || base_size > MAX_DOWNSAMPLE_SIZE
         {
             panic!(
-                "GeneratedEnvironmentMapLight source cubemap must be square power-of-two ≤ 8192, got {}×{}",
+                "GeneratedEnvironmentMapLight source cubemap must be square power-of-two ≤ {MAX_DOWNSAMPLE_SIZE}, got {}×{}",
                 base_size, src_image.texture_descriptor.size.height
             );
         }
@@ -969,6 +995,8 @@ pub fn generate_environment_map_light(
             dimension: Some(TextureViewDimension::Cube),
             ..Default::default()
         });
+
+        diffuse.sampler = ImageSampler::linear();
 
         let diffuse_handle = images.add(diffuse);
 
@@ -1000,6 +1028,8 @@ pub fn generate_environment_map_light(
             ..Default::default()
         });
 
+        specular.sampler = ImageSampler::linear();
+
         let specular_handle = images.add(specular);
 
         // Add the EnvironmentMapLight component with the placeholder handles
@@ -1014,5 +1044,9 @@ pub fn generate_environment_map_light(
 }
 
 impl SyncComponent<RenderApp, EnvironmentMapGenerationPlugin> for GeneratedEnvironmentMapLight {
-    type Target = RenderEnvironmentMap;
+    type Target = (
+        RenderEnvironmentMap,
+        IntermediateTextures,
+        GeneratorBindGroups,
+    );
 }

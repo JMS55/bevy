@@ -3,6 +3,7 @@ import package::realtime::world_cache_query::WORLD_CACHE_EMPTY_CELL;
 import package::realtime::bindings::{
     constants,
     world_cache,
+    WorldCacheRadiance,
 };
 
 enable wgpu_ray_query;
@@ -27,7 +28,8 @@ fn decay_world_cache(@builtin(global_invocation_id) global_id: vec3<u32>) {
 
         if life == 0u {
             world_cache.checksums[global_id.x] = WORLD_CACHE_EMPTY_CELL;
-            world_cache.radiance[global_id.x] = vec4(0.0);
+            world_cache.radiance[global_id.x] = WorldCacheRadiance(vec3(0.0), 0u);
+            world_cache.geometry_data[global_id.x].sample_count = 0.0;
             world_cache.luminance_deltas[global_id.x] = 0.0;
         }
     }

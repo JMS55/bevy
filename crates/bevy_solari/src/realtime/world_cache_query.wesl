@@ -9,7 +9,7 @@ import package::realtime::bindings::{
 enable wgpu_ray_query;
 
 /// Maximum amount of frames a cell can live for without being queried
-const WORLD_CACHE_CELL_LIFETIME: u32 = 10u;
+const WORLD_CACHE_CELL_LIFETIME: u32 = 30u;
 /// Number of slots to search for a cell
 const WORLD_CACHE_MAX_SEARCH_STEPS: u32 = 16u;
 
@@ -18,8 +18,33 @@ const WORLD_CACHE_EMPTY_CELL: u32 = 0u;
 /// Marker for a cell that isn't in the cache
 const WORLD_CACHE_CELL_NOT_FOUND: u32 = 0xFFFFFFFFu;
 
+struct WorldCacheSample {
+    irradiance: vec3<f32>,
+    /// Average direction towards the punctual and directional lights. The length is their share of the irradiance.
+    punctual_light: vec3<f32>,
+}
+
+fn pack_punctual_light(punctual_light: vec3<f32>) -> u32 {
+    let v = vec3<i32>(round(clamp(punctual_light, vec3(-1.0), vec3(1.0)) * vec3(1023.0, 1023.0, 511.0)));
+    return bitcast<u32>((v.x & 0x7FF) | ((v.y & 0x7FF) << 11u) | (v.z << 22u));
+}
+
+fn unpack_punctual_light(bits: u32) -> vec3<f32> {
+    let v = bitcast<i32>(bits);
+    return vec3<f32>(vec3(extractBits(v, 0u, 11u), extractBits(v, 11u, 11u), v >> 22u)) / vec3(1023.0, 1023.0, 511.0);
+}
+
 @if(!WORLD_CACHE_NON_ATOMIC_LIFE_BUFFER)
-fn query_world_cache(world_position: vec3<f32>, world_normal: vec3<f32>, view_position: vec3<f32>, cell_lifetime: u32, rng: ptr<function, u32>) -> vec3<f32> {
+fn query_world_cache(world_position: vec3<f32>, world_normal: vec3<f32>, view_position: vec3<f32>, cell_lifetime: u32, rng: ptr<function, u32>) -> WorldCacheSample {
+    let key = find_or_insert_cell(world_position, world_normal, view_position, cell_lifetime, rng);
+    if key == WORLD_CACHE_CELL_NOT_FOUND { return WorldCacheSample(vec3(0.0), vec3(0.0)); }
+    let cell = world_cache.radiance[key];
+    return WorldCacheSample(cell.irradiance, unpack_punctual_light(cell.punctual_light));
+}
+
+/// Returns the cell's slot, or WORLD_CACHE_CELL_NOT_FOUND if it was only just inserted and holds no light yet
+@if(!WORLD_CACHE_NON_ATOMIC_LIFE_BUFFER)
+fn find_or_insert_cell(world_position: vec3<f32>, world_normal: vec3<f32>, view_position: vec3<f32>, cell_lifetime: u32, rng: ptr<function, u32>) -> u32 {
     let cell_size = get_cell_size(world_position, view_position, rng);
     let world_normal_quantized = bitcast<vec3<u32>>(quantize_normal(world_normal));
 
@@ -40,7 +65,7 @@ fn query_world_cache(world_position: vec3<f32>, world_normal: vec3<f32>, view_po
     );
     if jittered_key != WORLD_CACHE_CELL_NOT_FOUND {
         reset_cell_lifetime(jittered_key, cell_lifetime);
-        return world_cache.radiance[jittered_key].rgb;
+        return jittered_key;
     }
 }
 
@@ -52,7 +77,7 @@ fn query_world_cache(world_position: vec3<f32>, world_normal: vec3<f32>, view_po
     if key != WORLD_CACHE_CELL_NOT_FOUND {
         // Cache entry already exists - get radiance
         reset_cell_lifetime(key, cell_lifetime);
-        return world_cache.radiance[key].rgb;
+        return key;
     }
 
     // Not found - insert into the first empty slot
@@ -62,7 +87,7 @@ fn query_world_cache(world_position: vec3<f32>, world_normal: vec3<f32>, view_po
         if existing_checksum == checksum {
             // find_cell_slot didn't find this cell, but another thread has since inserted it
             reset_cell_lifetime(key, cell_lifetime);
-            return world_cache.radiance[key].rgb;
+            return key;
         }
         if existing_checksum != WORLD_CACHE_EMPTY_CELL { continue; }
 
@@ -72,16 +97,16 @@ fn query_world_cache(world_position: vec3<f32>, world_normal: vec3<f32>, view_po
             reset_cell_lifetime(key, cell_lifetime);
             world_cache.geometry_data[key].world_position = world_position;
             world_cache.geometry_data[key].world_normal = world_normal;
-            return vec3(0.0);
+            return WORLD_CACHE_CELL_NOT_FOUND;
         }
         if cas.old_value == checksum {
             // Another thread inserted the same cell first
             reset_cell_lifetime(key, cell_lifetime);
-            return world_cache.radiance[key].rgb;
+            return key;
         }
     }
 
-    return vec3(0.0);
+    return WORLD_CACHE_CELL_NOT_FOUND;
 }
 
 @if(!WORLD_CACHE_NON_ATOMIC_LIFE_BUFFER)

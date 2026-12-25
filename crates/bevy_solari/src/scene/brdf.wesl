@@ -201,6 +201,33 @@ fn lobe_reflectances(material: ResolvedMaterial, F_ab: vec2<f32>) -> LobeReflect
     );
 }
 
+/// Light reflected towards `wo` by a surface lit by a world cache cell.
+///
+/// The cache doesn't store where its light came from, except for punctual and directional lights. Assume the rest came
+/// equally from everywhere.
+fn reflect_world_cache(irradiance: vec3<f32>, punctual_light: vec3<f32>, wo: vec3<f32>, world_normal: vec3<f32>, material: ResolvedMaterial) -> vec3<f32> {
+    let NdotV = max(dot(world_normal, wo), 0.0001);
+    let F_ab = F_AB(material.perceptual_roughness, NdotV);
+    let rho = lobe_reflectances(material, F_ab);
+    var specular = rho.specular;
+
+    let punctual_share = min(length(punctual_light), 1.0);
+    if punctual_share > 0.01 {
+        // One direction stands in for the whole cell, so widen sharp lobes to prevent fireflies
+        var widened_material = material;
+        widened_material.roughness = max(material.roughness, 0.25);
+        var context = brdf_eval_context(wo, world_normal, widened_material, F_ab);
+        context.diffuse = vec3(0.0);
+
+        let wi = normalize(punctual_light);
+        let NdotL = dot(world_normal, wi);
+        let punctual_specular = PI * evaluate_brdf_with_context(context, wi) / max(NdotL, 0.0001);
+        specular = mix(specular, punctual_specular, punctual_share);
+    }
+
+    return irradiance * (rho.diffuse + specular) / PI;
+}
+
 /// Share of a surface's total reflectance that leaves through the specular lobe, in 0..1.
 fn specular_fraction(material: ResolvedMaterial, F_ab: vec2<f32>) -> f32 {
     let rho = lobe_reflectances(material, F_ab);

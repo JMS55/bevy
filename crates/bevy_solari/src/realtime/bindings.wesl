@@ -119,9 +119,17 @@ fn empty_reservoir() -> Reservoir {
 
 struct WorldCacheGeometryData {
     world_position: vec3<f32>,
-    padding_a: u32,
+    /// How many temporal samples `WorldCacheRadiance` holds
+    sample_count: f32,
     world_normal: vec3<f32>,
-    padding_b: u32,
+    padding: u32,
+}
+
+/// Everything paths read from a cell, so that they only need a single load
+struct WorldCacheRadiance {
+    irradiance: vec3<f32>,
+    /// `WorldCacheSample::punctual_light`, as 11:11:10 snorms
+    punctual_light: u32,
 }
 
 /// Keep in sync with the packed world-cache layout constants in `prepare.rs`.
@@ -131,7 +139,7 @@ struct WorldCache {
     life: array<u32, WORLD_CACHE_SIZE>,
     @else
     life: array<atomic<u32>, WORLD_CACHE_SIZE>,
-    radiance: array<vec4<f32>, WORLD_CACHE_SIZE>,
+    radiance: array<WorldCacheRadiance, WORLD_CACHE_SIZE>,
     geometry_data: array<WorldCacheGeometryData, WORLD_CACHE_SIZE>,
     luminance_deltas: array<f32, WORLD_CACHE_SIZE>,
     a: array<u32, WORLD_CACHE_SIZE>,

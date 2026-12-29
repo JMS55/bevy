@@ -22,7 +22,7 @@ import package::atmosphere::{
     types::Atmosphere,
     bindings::{
         atmosphere, settings, view, lights, transmittance_lut, atmosphere_lut_sampler,
-        multiscattering_lut, sky_view_lut, aerial_view_lut, atmosphere_transforms,
+        multiscattering_lut, sky_view_lut, atmosphere_transforms,
         medium_density_lut, medium_scattering_lut, medium_sampler,
     },
     bruneton_functions::{
@@ -144,16 +144,21 @@ fn ndc_to_camera_dist(ndc: vec3<f32>) -> f32 {
 
 /// RGB channels: total inscattered light along the camera ray to the current sample.
 /// A channel: average transmittance across all wavelengths to the current sample.
-fn sample_aerial_view_lut(uv: vec2<f32>, t: f32) -> vec3<f32> {
-    let t_max = settings.aerial_view_lut_max_distance;
-    let num_slices = f32(settings.aerial_view_lut_size.z);
+fn sample_aerial_view_lut(
+    aerial_view_texture: texture_3d<f32>,
+    aerial_view_sampler: sampler,
+    t_max: f32,
+    uv: vec2<f32>,
+    t: f32,
+) -> vec3<f32> {
+    let num_slices = f32(textureDimensions(aerial_view_texture).z);
     // Each texel stores the value of the scattering integral over the whole slice,
     // which requires us to offset the w coordinate by half a slice. For
     // example, if we wanted the value of the integral at the boundary between slices,
     // we'd need to sample at the center of the previous slice, and vice-versa for
     // sampling in the center of a slice.
     let uvw = vec3(uv, saturate(t / t_max - 0.5 / num_slices));
-    let sample = textureSampleLevel(aerial_view_lut, atmosphere_lut_sampler, uvw, 0.0);
+    let sample = textureSampleLevel(aerial_view_texture, aerial_view_sampler, uvw, 0.0);
     // Since sampling anywhere between w=0 and w=t_slice will clamp to the first slice,
     // we need to do a linear step over the first slice towards zero at the camera's
     // position to recover the correct integral value.
@@ -207,7 +212,7 @@ fn sample_local_inscattering(local_scattering: vec3<f32>, ray_dir: vec3<f32>, wo
         let neg_LdotV = dot((*light).direction_to_light, ray_dir);
 
         let transmittance_to_light = sample_transmittance_lut(local_r, mu_light);
-        let shadow_factor = transmittance_to_light * f32(!ray_intersects_ground(local_r, mu_light));
+        let shadow_factor = transmittance_to_light * f32(!ray_intersects_ground(atmosphere, local_r, mu_light));
         let scattering_coeff = sample_scattering_lut(local_r, neg_LdotV);
 
         // Transmittance from scattering event to light source
@@ -227,7 +232,7 @@ fn sample_sun_radiance(ray_dir_ws: vec3<f32>) -> vec3<f32> {
     let r = length(view_pos);
     let up = normalize(view_pos);
     let mu_view = dot(ray_dir_ws, up);
-    let shadow_factor = f32(!ray_intersects_ground(r, mu_view));
+    let shadow_factor = f32(!ray_intersects_ground(atmosphere, r, mu_view));
     var sun_radiance = vec3(0.0);
     for (var light_i: u32 = 0u; light_i < lights.n_directional_lights; light_i++) {
         let light = &lights.directional_lights[light_i];
@@ -302,7 +307,7 @@ fn clamp_to_surface(atmosphere: Atmosphere, position: vec3<f32>) -> vec3<f32> {
 fn max_atmosphere_distance(r: f32, mu: f32) -> f32 {
     let t_top = distance_to_top_atmosphere_boundary(atmosphere, r, mu);
     let t_bottom = distance_to_bottom_atmosphere_boundary(r, mu);
-    let hits = ray_intersects_ground(r, mu);
+    let hits = ray_intersects_ground(atmosphere, r, mu);
     return mix(t_top, t_bottom, f32(hits));
 }
 
@@ -401,7 +406,7 @@ fn get_raymarch_segment(r: f32, mu: f32) -> RaymarchSegment {
     } else if r < atmosphere.outer_radius {
         // Inside atmosphere
         segment.start = 0.0;
-        segment.end = select(atmosphere_intersections.y, ground_intersections.x, ray_intersects_ground(r, mu));
+        segment.end = select(atmosphere_intersections.y, ground_intersections.x, ray_intersects_ground(atmosphere, r, mu));
     } else {
         // Outside atmosphere
         if atmosphere_intersections.x < 0.0 {
@@ -410,7 +415,7 @@ fn get_raymarch_segment(r: f32, mu: f32) -> RaymarchSegment {
         }
         // Start at atmosphere entry, end at exit or ground
         segment.start = atmosphere_intersections.x;
-        segment.end = select(atmosphere_intersections.y, ground_intersections.x, ray_intersects_ground(r, mu));
+        segment.end = select(atmosphere_intersections.y, ground_intersections.x, ray_intersects_ground(atmosphere, r, mu));
     }
 
     return segment;
@@ -488,7 +493,7 @@ fn raymarch_atmosphere(
     }
 
     // include reflected luminance from planet ground
-    if ground && ray_intersects_ground(r, mu) {
+    if ground && ray_intersects_ground(atmosphere, r, mu) {
         for (var light_i: u32 = 0u; light_i < lights.n_directional_lights; light_i++) {
             let light = &lights.directional_lights[light_i];
             let light_dir = (*light).direction_to_light;

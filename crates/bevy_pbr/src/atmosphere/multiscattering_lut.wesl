@@ -111,7 +111,7 @@ fn sample_multiscattering_dir(r: f32, ray_dir: vec3<f32>, light_dir: vec3<f32>) 
 
         let mu_light = dot(light_dir, local_up);
         let transmittance_to_light = sample_transmittance_lut(local_r, mu_light);
-        let shadow_factor = transmittance_to_light * f32(!ray_intersects_ground(local_r, mu_light));
+        let shadow_factor = transmittance_to_light * f32(!ray_intersects_ground(atmosphere, local_r, mu_light));
 
         let s = scattering * shadow_factor * FRAC_4_PI;
         let s_int = (s - s * sample_transmittance) / max(extinction, MIN_EXTINCTION);
@@ -124,7 +124,7 @@ fn sample_multiscattering_dir(r: f32, ray_dir: vec3<f32>, light_dir: vec3<f32>) 
     }
 
     //include reflected luminance from planet ground
-    if ray_intersects_ground(r, mu_view) {
+    if ray_intersects_ground(atmosphere, r, mu_view) {
         let transmittance_to_ground = exp(-optical_depth);
         let local_up = get_local_up(r, t_max, ray_dir);
         let mu_light = dot(light_dir, local_up);

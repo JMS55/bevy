@@ -2,7 +2,7 @@ import bevy_core_pipeline::tonemapping::tonemapping_luminance as luminance;
 import bevy_pbr::render::utils::{rand_f, rand_vec2f};
 import bevy_render::view::View;
 import package::scene::brdf::{evaluate_brdf, evaluate_and_sample_brdf, brdf_pdf, F_AB};
-import package::scene::sampling::{sample_random_light, area_to_solid_angle_pdf, emissive_light_area_pdf, power_heuristic, sample_environment_map_light, total_light_count};
+import package::scene::sampling::{sample_random_light, area_to_solid_angle_pdf, emissive_light_area_pdf, isinf, power_heuristic, sample_environment_map_light, sample_sun_disks, total_light_count};
 import package::scene::bindings::{trace_ray, resolve_ray_hit_full, RAY_T_MIN, RAY_T_MAX, MIRROR_ROUGHNESS_THRESHOLD};
 import package::scene::ray_cone::{ray_cone_from_camera, ray_cone_propagate, ray_cone_scatter};
 
@@ -11,6 +11,9 @@ enable wgpu_ray_query;
 @group(1) @binding(0) var accumulation_texture: texture_storage_2d<rgba32float, read_write>;
 @group(1) @binding(1) var view_output: texture_storage_2d<rgba16float, write>;
 @group(1) @binding(2) var<uniform> view: View;
+
+/// The largest value that fits in `view_output`, which is rgba16float
+const MAX_OUTPUT_VALUE = 65504.0;
 
 @compute @workgroup_size(8, 8, 1)
 fn pathtrace(@builtin(global_invocation_id) global_id: vec3<u32>) {
@@ -92,6 +95,10 @@ fn pathtrace(@builtin(global_invocation_id) global_id: vec3<u32>) {
             throughput /= rr;
         } else {
             radiance += throughput * sample_environment_map_light(ray_direction);
+            // Light sampling covers the sun, except for camera rays and mirror bounces
+            if p_bounce == 0.0 || isinf(p_bounce) {
+                radiance += throughput * sample_sun_disks(ray_origin, ray_direction);
+            }
             break;
         }
     }
@@ -102,5 +109,5 @@ fn pathtrace(@builtin(global_invocation_id) global_id: vec3<u32>) {
     // Accumulation over time via running average
     let new_color = mix(old_color.rgb, radiance, 1.0 / (old_color.a + 1.0));
     textureStore(accumulation_texture, global_id.xy, vec4(new_color, old_color.a + 1.0));
-    textureStore(view_output, global_id.xy, vec4(new_color, 1.0));
+    textureStore(view_output, global_id.xy, vec4(min(new_color, vec3(MAX_OUTPUT_VALUE)), 1.0));
 }

@@ -4,7 +4,7 @@ import bevy_render::maths::PI;
 import package::scene::brdf::{brdf_eval_context, brdf_pdf, evaluate_and_sample_brdf, F_AB};
 import package::realtime::light_candidates::sample_light_ris;
 import package::realtime::bindings::{Reservoir, constants, view};
-import package::scene::sampling::{area_to_solid_angle_pdf, emissive_light_area_pdf, isinf, power_heuristic, trace_visibility, sample_environment_map_light};
+import package::scene::sampling::{area_to_solid_angle_pdf, emissive_light_area_pdf, isinf, power_heuristic, trace_visibility, sample_environment_map_light, sample_sun_disks};
 import package::scene::bindings::{light_counts, MIRROR_ROUGHNESS_THRESHOLD, RAY_T_MAX, RAY_T_MIN, resolve_ray_hit_full, ResolvedMaterial, ResolvedRayHitFull, trace_ray};
 import package::realtime::world_cache_query::{get_cell_size, query_world_cache, WORLD_CACHE_CELL_LIFETIME};
 import package::scene::ray_cone::{RayCone, ray_cone_apply_curvature, ray_cone_apply_roughness, ray_cone_from_camera, ray_cone_propagate};
@@ -17,6 +17,9 @@ import package::realtime::resolve_denoiser_guides::{is_delta_mirror, psr_bounce_
 enable wgpu_ray_query;
 
 const CACHE_TERMINATION_MIN_SOLID_ANGLE = PI;
+
+/// The largest value that fits in `view_output`, which is rgba16float
+const MAX_OUTPUT_VALUE = 65504.0;
 
 /// What tracing one path produced.
 ///
@@ -81,6 +84,7 @@ fn generate_initial_path(world_position: vec3<f32>, world_normal: vec3<f32>, mat
     @if(DENOISER_GUIDE_BUFFERS)
     var psr = psr_init(material);
 
+    var only_mirror_bounces = true;
     for (var bounce = 0u; bounce < constants.max_bounces; bounce++) {
         let NdotV = max(dot(path.normal, path.wo), 0.0001);
         let F_ab = F_AB(path.material.perceptual_roughness, NdotV);
@@ -107,6 +111,7 @@ fn generate_initial_path(world_position: vec3<f32>, world_normal: vec3<f32>, mat
         path.radiance += trace_nee_shadow_ray(path.ray_origin, nee);
         if next_bounce.pdf == 0.0 { break; }
 
+        only_mirror_bounces = only_mirror_bounces && isinf(next_bounce.pdf);
         path.throughput_past_first_hit *= next_bounce.throughput;
         @if(RESTIR)
         if bounce == 0u { factor_out_x1_brdf(&path, next_bounce); }
@@ -121,11 +126,15 @@ fn generate_initial_path(world_position: vec3<f32>, world_normal: vec3<f32>, mat
                 psr_record_environment_miss(pixel_id);
             }
 
-            let environment_map_light_radiance = sample_environment_map_light(next_bounce.wi);
+            var environment_radiance = sample_environment_map_light(next_bounce.wi);
+            // Skip the sun after a rough bounce, since hitting it by chance makes fireflies
+            if only_mirror_bounces {
+                environment_radiance += sample_sun_disks(path.ray_origin, next_bounce.wi);
+            }
             @if(RESTIR)
-            generate_environment_map_light_candidate(&path, next_bounce, environment_map_light_radiance, bounce, rng);
+            generate_environment_map_light_candidate(&path, next_bounce, environment_radiance, bounce, rng);
             @else
-            path.radiance += path.throughput_past_first_hit * environment_map_light_radiance;
+            path.radiance += path.throughput_past_first_hit * environment_radiance;
 
             break;
         }
@@ -196,7 +205,8 @@ fn generate_initial_path(world_position: vec3<f32>, world_normal: vec3<f32>, mat
     }
 
     var result: InitialSamplingResult;
-    result.radiance = path.radiance;
+    // The sun's reflection can be too bright for view_output
+    result.radiance = min(path.radiance, vec3(MAX_OUTPUT_VALUE / view.exposure));
     @if(RESTIR)
     result.reservoir = finish_initial_reservoir(path);
     return result;

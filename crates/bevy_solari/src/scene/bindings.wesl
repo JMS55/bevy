@@ -100,6 +100,8 @@ struct DirectionalLight {
     cos_theta_max: f32,
     luminance: vec3<f32>,
     inverse_pdf: f32,
+    /// Only scales the visible sun disk, not the light it casts
+    sun_disk_intensity: f32,
 }
 
 /// A point or spot light. Point lights have no cone, e.g. `cos_outer <= -1`.

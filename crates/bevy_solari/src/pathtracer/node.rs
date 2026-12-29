@@ -2,11 +2,14 @@ use super::{prepare::PathtracerAccumulationTexture, Pathtracer};
 use crate::scene::{AtmosphereBindings, RaytracingSceneBindings};
 use bevy_asset::{load_embedded_asset, AssetServer};
 use bevy_ecs::{prelude::*, resource::Resource, system::Commands};
-use bevy_pbr::resources::{AtmosphereTextures, GpuAtmosphere};
+use bevy_pbr::{
+    resources::{AtmosphereTextures, GpuAtmosphere},
+    GpuAtmosphereSettings,
+};
 use bevy_render::{
     camera::ExtractedCamera,
     render_resource::{
-        binding_types::{sampler, texture_2d, texture_storage_2d, uniform_buffer},
+        binding_types::{sampler, texture_2d, texture_3d, texture_storage_2d, uniform_buffer},
         BindGroupEntries, BindGroupLayoutDescriptor, BindGroupLayoutEntries,
         CachedComputePipelineId, ComputePassDescriptor, ComputePipelineDescriptor,
         ImageSubresourceRange, PipelineCache, SamplerBindingType, ShaderStages,
@@ -52,6 +55,11 @@ pub fn init_pathtracer_pipelines(
                 ),
                 (11, sampler(SamplerBindingType::Filtering)),
                 (12, uniform_buffer::<GpuAtmosphere>(true)),
+                (
+                    13,
+                    texture_3d(TextureSampleType::Float { filterable: true }),
+                ),
+                (14, uniform_buffer::<GpuAtmosphereSettings>(true)),
             ),
         ),
     );
@@ -81,6 +89,7 @@ pub fn pathtracer(
         &ViewUniformOffset,
         Option<&AtmosphereTextures>,
         Option<&DynamicUniformIndex<GpuAtmosphere>>,
+        Option<&DynamicUniformIndex<GpuAtmosphereSettings>>,
     )>,
     pathtracer_pipelines: Option<Res<PathtracerPipelines>>,
     pipeline_cache: Res<PipelineCache>,
@@ -98,6 +107,7 @@ pub fn pathtracer(
         view_uniform_offset,
         atmosphere_textures,
         atmosphere_uniform_index,
+        atmosphere_settings_index,
     ) = view.into_inner();
 
     let Some(pathtracer_pipelines) = pathtracer_pipelines else {
@@ -114,6 +124,8 @@ pub fn pathtracer(
     };
 
     let atmosphere = atmosphere_bindings.view(atmosphere_textures, atmosphere_uniform_index);
+    let aerial_view =
+        atmosphere_bindings.aerial_view(atmosphere_textures, atmosphere_settings_index);
 
     let bind_group = render_device.create_bind_group(
         "pathtracer_bind_group",
@@ -125,6 +137,8 @@ pub fn pathtracer(
             (10, atmosphere.transmittance_lut),
             (11, atmosphere.sampler),
             (12, atmosphere.uniform),
+            (13, aerial_view.lut),
+            (14, aerial_view.settings),
         )),
     );
 
@@ -146,7 +160,11 @@ pub fn pathtracer(
     pass.set_bind_group(
         1,
         &bind_group,
-        &[view_uniform_offset.offset, atmosphere.offset],
+        &[
+            view_uniform_offset.offset,
+            atmosphere.offset,
+            aerial_view.settings_offset,
+        ],
     );
     pass.dispatch_workgroups(viewport.x.div_ceil(8), viewport.y.div_ceil(8), 1);
 }

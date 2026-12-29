@@ -56,7 +56,7 @@
 import package::atmosphere::{
     types::Atmosphere,
     bindings::atmosphere,
-    functions::{get_local_r, sample_transmittance_lut},
+    functions::get_local_r,
 };
 
 // Bruneton's paper calls the surface and exosphere "bottom radius" and "top radius".
@@ -137,24 +137,32 @@ fn distance_to_bottom_atmosphere_boundary(r: f32, mu: f32) -> f32 {
     return max(-r * mu - sqrt(positive_discriminant), 0.0);
 }
 
-fn ray_intersects_ground(r: f32, mu: f32) -> bool {
-    return mu < 0.0 && r * r * (mu * mu - 1.0) + atmosphere.inner_radius * atmosphere.inner_radius >= 0.0;
+fn ray_intersects_ground(atm: Atmosphere, r: f32, mu: f32) -> bool {
+    return mu < 0.0 && r * r * (mu * mu - 1.0) + atm.inner_radius * atm.inner_radius >= 0.0;
 }
 
 // NOTICE: This function is copyrighted by Eric Bruneton and INRIA, and falls
 // under the license reproduced in bruneton_functions.wesl (variant of MIT license)
-fn sample_transmittance_lut_segment(r: f32, mu: f32, t: f32) -> vec3<f32> {
+fn sample_transmittance_lut_segment(
+    atm: Atmosphere,
+    transmittance_texture: texture_2d<f32>,
+    transmittance_sampler: sampler,
+    r: f32,
+    mu: f32,
+    t: f32,
+) -> vec3<f32> {
     let r_t = get_local_r(r, mu, t);
     let mu_t = clamp((r * mu + t) / r_t, -1.0, 1.0);
 
-    if ray_intersects_ground(r, mu) {
-        return min(
-            sample_transmittance_lut(r_t, -mu_t) / sample_transmittance_lut(r, -mu),
-            vec3(1.0)
-        );
-    } else {
-        return min(
-            sample_transmittance_lut(r, mu) / sample_transmittance_lut(r_t, mu_t), vec3(1.0)
-        );
+    var start_uv = transmittance_lut_r_mu_to_uv(atm, r, mu);
+    var end_uv = transmittance_lut_r_mu_to_uv(atm, r_t, mu_t);
+    if ray_intersects_ground(atm, r, mu) {
+        // Flip the segment, so that it points away from the ground
+        start_uv = transmittance_lut_r_mu_to_uv(atm, r_t, -mu_t);
+        end_uv = transmittance_lut_r_mu_to_uv(atm, r, -mu);
     }
+
+    let start = textureSampleLevel(transmittance_texture, transmittance_sampler, start_uv, 0.0).rgb;
+    let end = textureSampleLevel(transmittance_texture, transmittance_sampler, end_uv, 0.0).rgb;
+    return min(start / end, vec3(1.0));
 }

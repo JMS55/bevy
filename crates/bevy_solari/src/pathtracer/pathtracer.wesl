@@ -1,6 +1,10 @@
 import bevy_core_pipeline::tonemapping::tonemapping_luminance as luminance;
+import bevy_pbr::atmosphere::bruneton_functions::sample_transmittance_lut_segment;
+import bevy_pbr::atmosphere::functions::{clamp_to_surface, sample_aerial_view_lut};
+import bevy_pbr::atmosphere::types::AtmosphereSettings;
 import bevy_pbr::render::utils::{rand_f, rand_vec2f};
 import bevy_render::view::View;
+import package::scene::atmosphere::{atmosphere, atmosphere_transmittance_lut, atmosphere_transmittance_sampler};
 import package::scene::brdf::{evaluate_brdf, evaluate_and_sample_brdf, brdf_pdf, F_AB};
 import package::scene::sampling::{sample_random_light, area_to_solid_angle_pdf, emissive_light_area_pdf, isinf, power_heuristic, sample_environment_map_light, sample_sun_disks, total_light_count};
 import package::scene::bindings::{trace_ray, resolve_ray_hit_full, RAY_T_MIN, RAY_T_MAX, MIRROR_ROUGHNESS_THRESHOLD};
@@ -11,6 +15,8 @@ enable wgpu_ray_query;
 @group(1) @binding(0) var accumulation_texture: texture_storage_2d<rgba32float, read_write>;
 @group(1) @binding(1) var view_output: texture_storage_2d<rgba16float, write>;
 @group(1) @binding(2) var<uniform> view: View;
+@group(1) @binding(13) var aerial_view_lut: texture_3d<f32>;
+@group(1) @binding(14) var<uniform> atmosphere_settings: AtmosphereSettings;
 
 /// The largest value that fits in `view_output`, which is rgba16float
 const MAX_OUTPUT_VALUE = 65504.0;
@@ -51,6 +57,13 @@ fn pathtrace(@builtin(global_invocation_id) global_id: vec3<u32>) {
             let ray_hit = resolve_ray_hit_full(ray, wo, ray_cone.width);
             let NdotV = max(dot(ray_hit.world_normal, wo), 0.0001);
             let F_ab = F_AB(ray_hit.material.perceptual_roughness, NdotV);
+
+            // Atmosphere between the camera and the first hit
+            if p_bounce == 0.0 && atmosphere.outer_radius > 0.0 {
+                let aerial_perspective = sample_aerial_perspective(pixel_uv, ray_direction, ray.t);
+                radiance += aerial_perspective.inscattering;
+                throughput *= aerial_perspective.transmittance;
+            }
 
             // Emissive contribution
             var mis_weight = 1.0;
@@ -110,4 +123,23 @@ fn pathtrace(@builtin(global_invocation_id) global_id: vec3<u32>) {
     let new_color = mix(old_color.rgb, radiance, 1.0 / (old_color.a + 1.0));
     textureStore(accumulation_texture, global_id.xy, vec4(new_color, old_color.a + 1.0));
     textureStore(view_output, global_id.xy, vec4(min(new_color, vec3(MAX_OUTPUT_VALUE)), 1.0));
+}
+
+struct AerialPerspective {
+    inscattering: vec3<f32>,
+    transmittance: vec3<f32>,
+}
+
+/// Matches `render_sky.wesl`. The aerial-view LUT is fit to the view frustum, so this only works for camera rays.
+fn sample_aerial_perspective(uv: vec2<f32>, ray_direction: vec3<f32>, ray_t: f32) -> AerialPerspective {
+    let position = clamp_to_surface(atmosphere, (atmosphere.world_to_atmosphere * vec4(view.world_position, 1.0)).xyz);
+    let ray = (atmosphere.world_to_atmosphere * vec4(ray_direction * ray_t, 0.0)).xyz;
+    let r = length(position);
+    let t = length(ray);
+    let mu = dot(ray, position) / (t * r);
+
+    return AerialPerspective(
+        sample_aerial_view_lut(aerial_view_lut, atmosphere_transmittance_sampler, atmosphere_settings.aerial_view_lut_max_distance, uv, t),
+        sample_transmittance_lut_segment(atmosphere, atmosphere_transmittance_lut, atmosphere_transmittance_sampler, r, mu, t),
+    );
 }

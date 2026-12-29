@@ -191,6 +191,8 @@ pub struct GpuDirectionalLight {
     cos_theta_max: f32,
     luminance: Vec3,
     inverse_pdf: f32,
+    sun_disk_intensity: f32,
+    _padding: [f32; 3],
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Pod, Zeroable)]
@@ -238,6 +240,8 @@ impl GpuDirectionalLight {
             cos_theta_max,
             luminance,
             inverse_pdf,
+            sun_disk_intensity: directional_light.sun_disk_intensity,
+            _padding: [0.0; 3],
         }
     }
 }

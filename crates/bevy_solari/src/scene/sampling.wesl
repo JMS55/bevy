@@ -169,6 +169,27 @@ fn sample_environment_map_light(world_direction: vec3<f32>) -> vec3<f32> {
     return textureSampleLevel(environment_map, environment_map_sampler, sample_direction, 0.0).rgb * environment_map_light.intensity;
 }
 
+/// Radiance of the sun disks seen by a ray that missed the scene.
+///
+/// Only use this for camera rays and mirror bounces. Light sampling already covers the rest.
+fn sample_sun_disks(ray_origin: vec3<f32>, ray_direction: vec3<f32>) -> vec3<f32> {
+    // Like in rasterization, sun disks are only visible in an atmosphere
+    if atmosphere.outer_radius <= 0.0 { return vec3(0.0); }
+
+    var radiance = vec3(0.0);
+    for (var light_id = 0u; light_id < light_counts.directional; light_id++) {
+        let directional_light = directional_lights[light_sources[light_id].id];
+        let has_disk = directional_light.cos_theta_max < 1.0;
+        if has_disk && dot(ray_direction, directional_light.direction_to_light) >= directional_light.cos_theta_max {
+            radiance += directional_light.luminance * directional_light.sun_disk_intensity;
+        }
+    }
+    if all(radiance == vec3(0.0)) { return vec3(0.0); }
+
+    // The sun's size is 0 because this is the transmittance along a single ray
+    return radiance * directional_light_transmittance(atmosphere, atmosphere_transmittance_lut, atmosphere_transmittance_sampler, ray_origin, ray_direction, 0.0);
+}
+
 /// The number of lights in the scene.
 fn total_light_count() -> u32 {
     return light_counts.directional + light_counts.local;

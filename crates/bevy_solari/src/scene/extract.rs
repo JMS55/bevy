@@ -201,6 +201,7 @@ pub struct ExtractedRaytracingDirectionalLight {
     pub direction_to_light: Vec3,
     pub illuminance: Vec3,
     pub sun_disk_angular_size: f32,
+    pub sun_disk_intensity: f32,
 }
 
 #[derive(Component, Clone, Copy, PartialEq, Debug)]
@@ -307,11 +308,13 @@ pub fn extract_raytracing_directional_lights(
             continue;
         }
 
+        let sun_disk = sun_disk.unwrap_or_default();
         entity_commands.insert(ExtractedRaytracingDirectionalLight {
             direction_to_light: transform.back().into(),
             illuminance: LinearRgba::from(directional_light.color).to_vec3()
                 * directional_light.illuminance,
-            sun_disk_angular_size: sun_disk.unwrap_or_default().angular_size,
+            sun_disk_angular_size: sun_disk.angular_size,
+            sun_disk_intensity: sun_disk.intensity,
         });
     }
 }

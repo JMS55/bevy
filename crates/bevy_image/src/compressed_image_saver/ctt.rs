@@ -5,7 +5,7 @@ use ctt::{
 };
 
 use super::{
-    ctt_helpers::{bevy_to_ctt_alpha_mode, choose_ctt_compressed_format, ctt_format},
+    ctt_helpers::{astc_enabled, bevy_to_ctt_alpha_mode, choose_ctt_compressed_format, ctt_format},
     CompressedImageSaverError, CompressedImageSaverSettings,
 };
 use crate::{Image, ImageFormat, ImageFormatSetting, ImageLoaderSettings};
@@ -39,11 +39,8 @@ impl CompressedImageSaverCtt {
         };
 
         let input_format = ctt_format(image.texture_descriptor.format)?;
-        let output_format = choose_ctt_compressed_format(
-            image.texture_descriptor.format,
-            color_space,
-            settings.is_normal_map,
-        )?;
+        let output_format =
+            choose_ctt_compressed_format(&image, color_space, settings, astc_enabled()?)?;
 
         let is_cubemap = matches!(
             image.texture_view_descriptor,

@@ -39,7 +39,7 @@ use wgpu_types::TextureFormat;
 ///   library to compress textures into `BCn` or `ASTC` formats, output as KTX2. Requires a C++
 ///   compiler; see the [ctt readme](https://github.com/cwfitzgerald/ctt?tab=readme-ov-file#prebuilt-binaries).
 ///   Outputs BCn by default (for desktop targets). Set
-///   `BEVY_COMPRESSED_IMAGE_SAVER_ASTC` to output `ASTC` instead (for mobile targets).
+///   `BEVY_COMPRESSED_IMAGE_SAVER_ASTC=1` to output `ASTC` instead (for mobile targets).
 ///
 /// - **`compressed_image_saver_universal`** — Uses `basis-universal` to compress textures into UASTC
 ///   (Basis Universal) format. This is a GPU-agnostic supercompressed format that can be
@@ -64,8 +64,8 @@ use wgpu_types::TextureFormat;
 /// | 2-channel (`Rg8Unorm`) | BC5 |
 /// | 2-channel snorm (`Rg8Snorm`) | BC5 snorm |
 /// | 16-bit / packed-float HDR (e.g. `Rgba16Float`, `Rgb9e5Ufloat`, `Rg11b10Ufloat`) | BC6H |
-/// | 4-channel LDR (e.g. `Rgba8Unorm`) | BC7 |
-/// | 4-channel sRGB (e.g. `Rgba8UnormSrgb`) | BC7 sRGB |
+/// | 4-channel LDR (e.g. `Rgba8Unorm`) | BC7, or BC1 (see [Quality](#quality-for-compressed_image_saver)) |
+/// | 4-channel sRGB (e.g. `Rgba8UnormSrgb`) | BC7 sRGB, or BC1 sRGB (see [Quality](#quality-for-compressed_image_saver)) |
 /// | Integer, 32-bit float, ≥16-bit-per-channel normalized, and snorm RGBA formats | Uncompressed KTX2 (passthrough) |
 /// | Already compressed (`BCn`, `ASTC`, `ETC2`, `EAC`) | Re-encoded to the same format |
 ///
@@ -77,22 +77,27 @@ use wgpu_types::TextureFormat;
 ///
 /// # ASTC override (for compressed_image_saver)
 ///
-/// Set the `BEVY_COMPRESSED_IMAGE_SAVER_ASTC` environment variable to compress into `ASTC`
+/// Set the `BEVY_COMPRESSED_IMAGE_SAVER_ASTC` environment variable to `1` to compress into `ASTC`
 /// instead of `BCn`. `ASTC` is natively supported on mobile GPUs (Android, iOS) and some
 /// desktop GPUs, while `BCn` is typically only supported on desktop GPUs.
 ///
-/// The value specifies the block size. Larger blocks compress more aggressively (smaller
-/// files, less VRAM) at the cost of quality. If set to an empty string or `1`, defaults
-/// to `4x4`.
+/// # Quality (for compressed_image_saver)
 ///
-/// | Block size | Bits per pixel | Notes |
+/// [`CompressedImageSaverSettings::quality`] trades quality for size per texture. It applies to
+/// both `BCn` and `ASTC`:
+///
+/// | Quality | `BCn` | `ASTC` |
 /// |---|---|---|
-/// | `4x4` | 8.00 | Highest quality, same bit rate as BC7 |
-/// | `6x6` | 3.56 | Good balance of quality and size |
-/// | `8x8` | 2.00 | Aggressive, suitable for `base_color_texture` |
+/// | [`ImageCompressorQuality::High`] | BC7 (8 bits per pixel) | `4x4` blocks (8 bits per pixel) |
+/// | [`ImageCompressorQuality::Low`] | BC1 (4 bits per pixel) | `8x8` blocks (2 bits per pixel) |
 ///
-/// All 14 `ASTC` block sizes are supported: `4x4`, `5x4`, `5x5`, `6x5`, `6x6`, `8x5`,
-/// `8x6`, `8x8`, `10x5`, `10x6`, `10x8`, `10x10`, `12x10`, `12x12`.
+/// Exceptions for [`ImageCompressorQuality::Low`]:
+///
+/// - `BCn` only has a smaller format for opaque 4-channel LDR textures. Textures with
+///   transparent texels still use BC7, and normal maps, 1-channel, 2-channel, and HDR textures
+///   use the same format as [`ImageCompressorQuality::High`].
+/// - `ASTC` uses `4x4` blocks if the width or height is not a multiple of 8, because GPU textures
+///   must be a multiple of the block size.
 ///
 /// # Mipmap generation
 ///
@@ -103,7 +108,7 @@ use wgpu_types::TextureFormat;
 /// # Settings
 ///
 /// Per-texture behavior is configured via [`CompressedImageSaverSettings`] (`is_normal_map`,
-/// `input_alpha_mode`, `output_alpha_mode`, `generate_mipmaps`). The defaults are tuned for color textures; you
+/// `input_alpha_mode`, `output_alpha_mode`, `generate_mipmaps`, `quality`). The defaults are tuned for color textures; you
 /// **must** review these for every texture you compress — `is_normal_map` must be set to true
 /// for normal maps, and the wrong alpha mode produces colored fringes at transparent
 /// edges. See the field docs for details.
@@ -177,6 +182,11 @@ pub struct CompressedImageSaverSettings {
     /// Defaults to `true`. Mipmaps prevent aliasing when textures are minified and improve GPU
     /// cache locality, so they are almost always wanted for material textures.
     pub generate_mipmaps: bool,
+    /// Trades quality for texture size, for both `BCn` and `ASTC` output.
+    ///
+    /// Defaults to [`ImageCompressorQuality::High`]. Ignored by the
+    /// `compressed_image_saver_universal` backend.
+    pub quality: ImageCompressorQuality,
 }
 
 impl Default for CompressedImageSaverSettings {
@@ -186,6 +196,7 @@ impl Default for CompressedImageSaverSettings {
             input_alpha_mode: ImageCompressorAlphaMode::Straight,
             output_alpha_mode: ImageCompressorAlphaMode::Premultiplied,
             generate_mipmaps: true,
+            quality: ImageCompressorQuality::High,
         }
     }
 }
@@ -199,6 +210,19 @@ pub enum ImageCompressorAlphaMode {
     Premultiplied,
     /// The image has no alpha channel.
     Opaque,
+}
+
+/// Quality of the compressed output of [`CompressedImageSaver`].
+///
+/// See the [`CompressedImageSaver`] docs for the formats each level uses.
+#[derive(Serialize, Deserialize, Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ImageCompressorQuality {
+    /// Best quality. Uses BC7 or `ASTC` `4x4` for color textures.
+    #[default]
+    High,
+    /// Smaller textures with more visible compression artifacts. Uses BC1 or `ASTC` `8x8` where
+    /// possible.
+    Low,
 }
 
 /// Errors encountered when writing compressed images via [`CompressedImageSaver`].

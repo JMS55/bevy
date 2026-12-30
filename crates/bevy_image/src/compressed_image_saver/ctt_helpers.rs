@@ -10,70 +10,78 @@ use ctt::{
 use ktx2::Format;
 use wgpu_types::TextureFormat;
 
-use super::{CompressedImageSaverError, ImageCompressorAlphaMode};
-use crate::ctt_format::wgpu_to_ctt_texture_format;
+use super::{
+    CompressedImageSaverError, CompressedImageSaverSettings, ImageCompressorAlphaMode,
+    ImageCompressorQuality,
+};
+use crate::{ctt_format::wgpu_to_ctt_texture_format, Image};
 
-/// Returns `Some((unorm, hdr))` ASTC format pair if the env var is set, `None` otherwise.
-pub fn parse_astc_env_var() -> Result<Option<(Format, Format)>, CompressedImageSaverError> {
+/// Whether `BEVY_COMPRESSED_IMAGE_SAVER_ASTC` is set to output `ASTC` instead of `BCn`.
+pub fn astc_enabled() -> Result<bool, CompressedImageSaverError> {
     let Ok(val) = env::var("BEVY_COMPRESSED_IMAGE_SAVER_ASTC") else {
-        return Ok(None);
+        return Ok(false);
     };
 
-    let val = val.trim();
-    let (unorm, hdr) = match val {
-        "" | "1" | "4x4" => (Format::ASTC_4x4_UNORM_BLOCK, Format::ASTC_4x4_SFLOAT_BLOCK),
-        "5x4" => (Format::ASTC_5x4_UNORM_BLOCK, Format::ASTC_5x4_SFLOAT_BLOCK),
-        "5x5" => (Format::ASTC_5x5_UNORM_BLOCK, Format::ASTC_5x5_SFLOAT_BLOCK),
-        "6x5" => (Format::ASTC_6x5_UNORM_BLOCK, Format::ASTC_6x5_SFLOAT_BLOCK),
-        "6x6" => (Format::ASTC_6x6_UNORM_BLOCK, Format::ASTC_6x6_SFLOAT_BLOCK),
-        "8x5" => (Format::ASTC_8x5_UNORM_BLOCK, Format::ASTC_8x5_SFLOAT_BLOCK),
-        "8x6" => (Format::ASTC_8x6_UNORM_BLOCK, Format::ASTC_8x6_SFLOAT_BLOCK),
-        "8x8" => (Format::ASTC_8x8_UNORM_BLOCK, Format::ASTC_8x8_SFLOAT_BLOCK),
-        "10x5" => (
-            Format::ASTC_10x5_UNORM_BLOCK,
-            Format::ASTC_10x5_SFLOAT_BLOCK,
-        ),
-        "10x6" => (
-            Format::ASTC_10x6_UNORM_BLOCK,
-            Format::ASTC_10x6_SFLOAT_BLOCK,
-        ),
-        "10x8" => (
-            Format::ASTC_10x8_UNORM_BLOCK,
-            Format::ASTC_10x8_SFLOAT_BLOCK,
-        ),
-        "10x10" => (
-            Format::ASTC_10x10_UNORM_BLOCK,
-            Format::ASTC_10x10_SFLOAT_BLOCK,
-        ),
-        "12x10" => (
-            Format::ASTC_12x10_UNORM_BLOCK,
-            Format::ASTC_12x10_SFLOAT_BLOCK,
-        ),
-        "12x12" => (
-            Format::ASTC_12x12_UNORM_BLOCK,
-            Format::ASTC_12x12_SFLOAT_BLOCK,
-        ),
-        other => {
-            return Err(CompressedImageSaverError::CompressionFailed(
-                format!("Invalid BEVY_COMPRESSED_IMAGE_SAVER_ASTC block size: {other:?}. \
-                    Expected one of: 4x4, 5x4, 5x5, 6x5, 6x6, 8x5, 8x6, 8x8, 10x5, 10x6, 10x8, 10x10, 12x10, 12x12")
-                    .into(),
-            ));
-        }
-    };
+    match val.trim() {
+        "" | "1" => Ok(true),
+        "0" => Ok(false),
+        other => Err(CompressedImageSaverError::CompressionFailed(
+            format!(
+                "Invalid BEVY_COMPRESSED_IMAGE_SAVER_ASTC value: {other:?}. Expected 0 or 1. \
+                To change the ASTC block size, use CompressedImageSaverSettings::quality"
+            )
+            .into(),
+        )),
+    }
+}
 
-    Ok(Some((unorm, hdr)))
+/// Returns the `(unorm, hdr)` ASTC formats for the image.
+fn choose_astc_block(image: &Image, quality: ImageCompressorQuality) -> (Format, Format) {
+    // wgpu requires texture sizes to be a multiple of the block size
+    let fits_8x8 = image.width().is_multiple_of(8) && image.height().is_multiple_of(8);
+    if quality == ImageCompressorQuality::Low && fits_8x8 {
+        (Format::ASTC_8x8_UNORM_BLOCK, Format::ASTC_8x8_SFLOAT_BLOCK)
+    } else {
+        (Format::ASTC_4x4_UNORM_BLOCK, Format::ASTC_4x4_SFLOAT_BLOCK)
+    }
+}
+
+/// Whether a 4-channel LDR image has no transparency.
+fn is_opaque(image: &Image, settings: &CompressedImageSaverSettings) -> bool {
+    if settings.input_alpha_mode == ImageCompressorAlphaMode::Opaque
+        || settings.output_alpha_mode == ImageCompressorAlphaMode::Opaque
+    {
+        return true;
+    }
+
+    // Alpha is in the top bits of the last byte
+    let alpha_mask = match image.texture_descriptor.format {
+        TextureFormat::Rgba8Unorm
+        | TextureFormat::Rgba8UnormSrgb
+        | TextureFormat::Bgra8Unorm
+        | TextureFormat::Bgra8UnormSrgb => 0xff,
+        TextureFormat::Rgb10a2Unorm => 0xc0,
+        _ => return false,
+    };
+    image.data.as_ref().is_some_and(|data| {
+        data.as_chunks::<4>()
+            .0
+            .iter()
+            .all(|texel| texel[3] & alpha_mask == alpha_mask)
+    })
 }
 
 pub fn choose_ctt_compressed_format(
-    input: TextureFormat,
+    image: &Image,
     color_space: ColorSpace,
-    is_normal_map: bool,
+    settings: &CompressedImageSaverSettings,
+    astc: bool,
 ) -> Result<TargetFormat, CompressedImageSaverError> {
-    let astc_block = parse_astc_env_var()?;
+    let input = image.texture_descriptor.format;
+    let astc_block = astc.then(|| choose_astc_block(image, settings.quality));
 
     // Normal maps go to a two-channel format (X, Y) regardless of the input's channel count
-    if is_normal_map {
+    if settings.is_normal_map {
         return Ok(match astc_block {
             Some((astc_unorm, _)) => TargetFormat::Compressed {
                 encoder: Encoder::Astcenc(AstcencSettings {
@@ -147,6 +155,9 @@ pub fn choose_ctt_compressed_format(
         | TextureFormat::Rgb10a2Unorm => {
             if let Some((astc_unorm, _)) = astc_block {
                 astc_unorm
+            } else if settings.quality == ImageCompressorQuality::Low && is_opaque(image, settings)
+            {
+                Format::BC1_RGBA_UNORM_BLOCK
             } else {
                 Format::BC7_UNORM_BLOCK
             }
@@ -241,5 +252,99 @@ pub fn bevy_to_ctt_alpha_mode(alpha_mode: ImageCompressorAlphaMode) -> AlphaMode
         ImageCompressorAlphaMode::Straight => AlphaMode::Straight,
         ImageCompressorAlphaMode::Premultiplied => AlphaMode::Premultiplied,
         ImageCompressorAlphaMode::Opaque => AlphaMode::Opaque,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bevy_asset::RenderAssetUsages;
+    use wgpu_types::{Extent3d, TextureDimension};
+
+    fn image(size: u32, texel: &[u8], format: TextureFormat) -> Image {
+        Image::new_fill(
+            Extent3d {
+                width: size,
+                height: size,
+                depth_or_array_layers: 1,
+            },
+            TextureDimension::D2,
+            texel,
+            format,
+            RenderAssetUsages::default(),
+        )
+    }
+
+    fn choose(image: &Image, settings: &CompressedImageSaverSettings, astc: bool) -> Format {
+        let color_space = if image.texture_descriptor.format.has_srgb_suffix() {
+            ColorSpace::Srgb
+        } else {
+            ColorSpace::Linear
+        };
+        match choose_ctt_compressed_format(image, color_space, settings, astc).unwrap() {
+            TargetFormat::Compressed { format, .. } | TargetFormat::Uncompressed(format) => format,
+        }
+    }
+
+    fn low() -> CompressedImageSaverSettings {
+        CompressedImageSaverSettings {
+            quality: ImageCompressorQuality::Low,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn high_quality_is_the_default() {
+        let settings = CompressedImageSaverSettings::default();
+        let image = image(8, &[255; 4], TextureFormat::Rgba8UnormSrgb);
+        assert_eq!(choose(&image, &settings, false), Format::BC7_SRGB_BLOCK);
+        assert_eq!(choose(&image, &settings, true), Format::ASTC_4x4_SRGB_BLOCK);
+    }
+
+    #[test]
+    fn low_quality_uses_smaller_formats() {
+        let image = image(8, &[255; 4], TextureFormat::Rgba8UnormSrgb);
+        assert_eq!(choose(&image, &low(), false), Format::BC1_RGBA_SRGB_BLOCK);
+        assert_eq!(choose(&image, &low(), true), Format::ASTC_8x8_SRGB_BLOCK);
+    }
+
+    #[test]
+    fn low_quality_keeps_bc7_for_transparency() {
+        let transparent = image(8, &[255, 255, 255, 254], TextureFormat::Rgba8Unorm);
+        assert_eq!(choose(&transparent, &low(), false), Format::BC7_UNORM_BLOCK);
+
+        let settings = CompressedImageSaverSettings {
+            input_alpha_mode: ImageCompressorAlphaMode::Opaque,
+            ..low()
+        };
+        assert_eq!(
+            choose(&transparent, &settings, false),
+            Format::BC1_RGBA_UNORM_BLOCK
+        );
+
+        let opaque = image(8, &[0, 0, 0, 0xc0], TextureFormat::Rgb10a2Unorm);
+        assert_eq!(choose(&opaque, &low(), false), Format::BC1_RGBA_UNORM_BLOCK);
+        let transparent = image(8, &[0, 0, 0, 0x80], TextureFormat::Rgb10a2Unorm);
+        assert_eq!(choose(&transparent, &low(), false), Format::BC7_UNORM_BLOCK);
+    }
+
+    #[test]
+    fn low_quality_astc_respects_block_size() {
+        let image = image(12, &[255; 4], TextureFormat::Rgba8Unorm);
+        assert_eq!(choose(&image, &low(), true), Format::ASTC_4x4_UNORM_BLOCK);
+    }
+
+    #[test]
+    fn low_quality_normal_maps() {
+        let settings = CompressedImageSaverSettings {
+            is_normal_map: true,
+            ..low()
+        };
+        let image = image(8, &[128, 128, 255, 255], TextureFormat::Rgba8Unorm);
+        assert_eq!(choose(&image, &settings, false), Format::BC5_UNORM_BLOCK);
+        assert_eq!(
+            choose(&image, &settings, true),
+            Format::ASTC_8x8_UNORM_BLOCK
+        );
     }
 }

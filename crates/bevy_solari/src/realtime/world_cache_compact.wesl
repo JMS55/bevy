@@ -1,5 +1,5 @@
 import constants::WORLD_CACHE_SIZE;
-import package::realtime::world_cache_query::WORLD_CACHE_EMPTY_CELL;
+import package::realtime::world_cache_query::{WORLD_CACHE_EMPTY_CELL, WORLD_CACHE_LIFE_OFFSET};
 import package::realtime::bindings::{
     constants,
     world_cache,
@@ -15,14 +15,17 @@ struct DispatchIndirectArgs {
 
 @group(2) @binding(0) var<storage, read_write> world_cache_active_cells_dispatch: DispatchIndirectArgs;
 
-/// Every invocation handles 8 consecutive cells of a 1024 cell block.
-const CELLS_PER_INVOCATION: u32 = 8u;
-const INVOCATIONS_PER_BLOCK: u32 = 128u;
+/// Every invocation handles the 4 consecutive cells that share a `life` element.
+const CELLS_PER_INVOCATION: u32 = 4u;
+const INVOCATIONS_PER_BLOCK: u32 = 256u;
 const BLOCK_COUNT: u32 = WORLD_CACHE_SIZE / 1024u;
 const BLOCKS_PER_INVOCATION: u32 = 1024u / INVOCATIONS_PER_BLOCK;
 
+/// Lowest bit of each of the 4 lifetimes in a `life` element
+const LIFE_LOW_BITS: u32 = 0x01010101u;
+
 // Subgroups have at least 4 invocations
-var<workgroup> subgroup_totals: array<u32, INVOCATIONS_PER_BLOCK / 4u>;
+var<workgroup> subgroup_sums: array<vec2<u32>, INVOCATIONS_PER_BLOCK / 4u>;
 
 struct Subgroup {
     @builtin(subgroup_id) id: u32,
@@ -31,60 +34,50 @@ struct Subgroup {
     @builtin(num_subgroups) count: u32,
 }
 
-/// Index of the invocation in the workgroup, in the order that `workgroup_scan` sums.
+/// Index of the invocation in the workgroup, ordered by subgroup, so that prefix sums over it can use subgroup ops.
 /// `local_invocation_index` can't be used, as its mapping to subgroups is unspecified.
 fn scan_index(subgroup: Subgroup) -> u32 {
     return subgroup.id * subgroup.size + subgroup.invocation_id;
 }
 
-struct Scan {
-    /// Sum over the invocations with a lower `scan_index`
-    before: u32,
-    /// Sum over the whole workgroup
-    total: u32,
+/// Sets the lowest bit of each nonzero lifetime.
+fn nonzero_lives(lives: u32) -> u32 {
+    // Adding 127 to the low 7 bits of a lifetime carries into its high bit, unless they are all 0
+    let low_7_bits = 127u * LIFE_LOW_BITS;
+    return ((((lives & low_7_bits) + low_7_bits) | lives) >> 7u) & LIFE_LOW_BITS;
 }
 
-fn workgroup_scan(value: u32, subgroup: Subgroup) -> Scan {
-    var scan = Scan(subgroupExclusiveAdd(value), 0u);
-    let subgroup_total = subgroupAdd(value);
-    if subgroup.invocation_id == 0u { subgroup_totals[subgroup.id] = subgroup_total; }
-    workgroupBarrier();
-    for (var i = 0u; i < subgroup.count; i++) {
-        if i < subgroup.id { scan.before += subgroup_totals[i]; }
-        scan.total += subgroup_totals[i];
-    }
-    return scan;
-}
-
-/// Ages the cells of a block, and records which are still alive:
-/// * `a` holds a mask of live cells per invocation, and how many live cells precede it in the block
-/// * `b` holds the live cell count per block
+/// Ages all cells, and counts how many are still alive per block.
 @compute @workgroup_size(INVOCATIONS_PER_BLOCK, 1, 1)
 fn decay_world_cache(@builtin(workgroup_id) block: vec3<u32>, subgroup: Subgroup) {
     let index = block.x * INVOCATIONS_PER_BLOCK + scan_index(subgroup);
 
-    var live_mask = 0u;
-    for (var i = 0u; i < CELLS_PER_INVOCATION; i++) {
-        let cell_id = index * CELLS_PER_INVOCATION + i;
-        var life = world_cache.life[cell_id];
-        if life > 0u {
-            life = select(life - 1u, 0u, bool(constants.reset));
-            world_cache.life[cell_id] = life;
+    var lives = world_cache.life[index];
+    var live = nonzero_lives(lives);
+    if live != 0u {
+        // Subtract 1 from every live cell at once
+        lives -= live;
+        var dead = live & ~nonzero_lives(lives ^ (WORLD_CACHE_LIFE_OFFSET * LIFE_LOW_BITS));
+        if bool(constants.reset) { dead = live; }
+        live &= ~dead;
+        world_cache.life[index] = lives & (live * 255u);
 
-            if life == 0u {
-                world_cache.checksums[cell_id] = WORLD_CACHE_EMPTY_CELL;
-                world_cache.radiance[cell_id] = vec4(0.0);
-                world_cache.luminance_deltas[cell_id] = 0.0;
-            } else {
-                live_mask |= 1u << i;
-            }
+        while dead != 0u {
+            let cell_id = index * CELLS_PER_INVOCATION + firstTrailingBit(dead) / 8u;
+            world_cache.checksums[cell_id] = WORLD_CACHE_EMPTY_CELL;
+            world_cache.radiance[cell_id] = vec4(0.0);
+            world_cache.luminance_deltas[cell_id] = 0.0;
+            dead &= dead - 1u;
         }
     }
 
-    let live_cells = workgroup_scan(countOneBits(live_mask), subgroup);
-    world_cache.a[index] = (live_cells.before << CELLS_PER_INVOCATION) | live_mask;
+    let subgroup_live_cells = subgroupAdd(countOneBits(live));
+    if subgroup.invocation_id == 0u { subgroup_sums[subgroup.id].x = subgroup_live_cells; }
+    workgroupBarrier();
     if subgroup.id == 0u && subgroup.invocation_id == 0u {
-        world_cache.b[block.x] = live_cells.total;
+        var live_cells = 0u;
+        for (var i = 0u; i < subgroup.count; i++) { live_cells += subgroup_sums[i].x; }
+        world_cache.block_cell_counts[block.x] = live_cells;
     }
 }
 
@@ -94,19 +87,27 @@ fn decay_world_cache(@builtin(workgroup_id) block: vec3<u32>, subgroup: Subgroup
 fn compact_world_cache(@builtin(workgroup_id) block: vec3<u32>, subgroup: Subgroup) {
     let invocation = scan_index(subgroup);
     let index = block.x * INVOCATIONS_PER_BLOCK + invocation;
+    var live = nonzero_lives(world_cache.life[index]);
 
-    var earlier_cells = 0u;
+    // x: live cells in this block, y: live cells in earlier blocks
+    var live_cells = vec2(countOneBits(live), 0u);
     for (var i = 0u; i < BLOCKS_PER_INVOCATION; i++) {
         let other_block = invocation * BLOCKS_PER_INVOCATION + i;
-        if other_block < block.x { earlier_cells += world_cache.b[other_block]; }
+        if other_block < block.x { live_cells.y += world_cache.block_cell_counts[other_block]; }
     }
 
-    let packed = world_cache.a[index];
-    var live_mask = packed & ((1u << CELLS_PER_INVOCATION) - 1u);
-    var compacted_index = workgroup_scan(earlier_cells, subgroup).total + (packed >> CELLS_PER_INVOCATION);
-    while live_mask != 0u {
-        world_cache.active_cell_indices[compacted_index] = index * CELLS_PER_INVOCATION + firstTrailingBit(live_mask);
-        live_mask &= live_mask - 1u;
+    var compacted_index = subgroupExclusiveAdd(live_cells.x);
+    let subgroup_sum = subgroupAdd(live_cells);
+    if subgroup.invocation_id == 0u { subgroup_sums[subgroup.id] = subgroup_sum; }
+    workgroupBarrier();
+    for (var i = 0u; i < subgroup.count; i++) {
+        if i < subgroup.id { compacted_index += subgroup_sums[i].x; }
+        compacted_index += subgroup_sums[i].y;
+    }
+
+    while live != 0u {
+        world_cache.active_cell_indices[compacted_index] = index * CELLS_PER_INVOCATION + firstTrailingBit(live) / 8u;
+        live &= live - 1u;
         compacted_index += 1u;
     }
 

@@ -198,6 +198,9 @@ pub struct SolariLighting {
     /// per frame, taking turns, so each active cell is updated about once every
     /// `active_cells / world_cache_max_cell_updates_per_frame` frames (rounded up).
     ///
+    /// Cells that go unused for 10 frames are removed from the cache. If taking turns takes longer
+    /// than that, cells that are only used briefly may be removed before their first update.
+    ///
     /// When there are fewer active cells than this, all of them update every frame.
     pub world_cache_max_cell_updates_per_frame: u32,
 

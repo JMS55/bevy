@@ -94,15 +94,16 @@ struct WorldCacheGeometryData {
 /// Keep in sync with the packed world-cache layout constants in `prepare.rs`.
 struct WorldCache {
     checksums: array<atomic<u32>, constants::WORLD_CACHE_SIZE>,
+    /// 8 bits per cell, see `WORLD_CACHE_LIFE_OFFSET`
     @if(WORLD_CACHE_NON_ATOMIC_LIFE_BUFFER)
-    life: array<u32, constants::WORLD_CACHE_SIZE>,
+    life: array<u32, constants::WORLD_CACHE_SIZE / 4u>,
     @if(!WORLD_CACHE_NON_ATOMIC_LIFE_BUFFER)
-    life: array<atomic<u32>, constants::WORLD_CACHE_SIZE>,
+    life: array<atomic<u32>, constants::WORLD_CACHE_SIZE / 4u>,
     radiance: array<vec4<f32>, constants::WORLD_CACHE_SIZE>,
     geometry_data: array<WorldCacheGeometryData, constants::WORLD_CACHE_SIZE>,
     luminance_deltas: array<f32, constants::WORLD_CACHE_SIZE>,
-    a: array<u32, constants::WORLD_CACHE_SIZE>,
-    b: array<u32, constants::WORLD_CACHE_SIZE / 1024u>,
+    /// Live cells per block of 1024 cells
+    block_cell_counts: array<u32, constants::WORLD_CACHE_SIZE / 1024u>,
     active_cell_indices: array<u32, constants::WORLD_CACHE_SIZE>,
     active_cells_count: u32,
     update_window_start: u32,

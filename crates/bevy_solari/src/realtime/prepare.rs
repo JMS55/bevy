@@ -49,13 +49,16 @@ const _: () = assert!(
         && WORLD_CACHE_SIZE >= 2u64.pow(10)
         && WORLD_CACHE_SIZE <= 2u64.pow(20)
 );
-/// Sum of per-cell field sizes in `WorldCache`. Keep in sync with `bindings.wesl`.
-const WORLD_CACHE_ENTRY_SIZE: u64 = 68;
-/// Size of the fixed `b` array (`array<u32, WORLD_CACHE_SIZE / 1024>`).
-const WORLD_CACHE_B_SIZE: u64 = (WORLD_CACHE_SIZE / 1024) * size_of::<u32>() as u64;
+/// Sum of per-cell field sizes in `WorldCache`, excluding `life`. Keep in sync with `bindings.wesl`.
+const WORLD_CACHE_ENTRY_SIZE: u64 = 60;
+/// Size of the `life` array (8 bits per cell).
+const WORLD_CACHE_LIFE_SIZE: u64 = WORLD_CACHE_SIZE;
+/// Size of the `block_cell_counts` array (`array<u32, WORLD_CACHE_SIZE / 1024>`).
+const WORLD_CACHE_BLOCK_CELL_COUNTS_SIZE: u64 = (WORLD_CACHE_SIZE / 1024) * size_of::<u32>() as u64;
 /// Offset of `active_cells_count`.
-pub const WORLD_CACHE_ACTIVE_CELLS_COUNT_OFFSET: u64 =
-    WORLD_CACHE_SIZE * WORLD_CACHE_ENTRY_SIZE + WORLD_CACHE_B_SIZE;
+pub const WORLD_CACHE_ACTIVE_CELLS_COUNT_OFFSET: u64 = WORLD_CACHE_SIZE * WORLD_CACHE_ENTRY_SIZE
+    + WORLD_CACHE_LIFE_SIZE
+    + WORLD_CACHE_BLOCK_CELL_COUNTS_SIZE;
 /// Must stay under wgpu's default `max_storage_buffer_binding_size` (128 MiB or 2^27 bytes).
 pub const WORLD_CACHE_BUFFER_SIZE: u64 =
     (WORLD_CACHE_ACTIVE_CELLS_COUNT_OFFSET + 2 * size_of::<u32>() as u64).next_multiple_of(16);

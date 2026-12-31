@@ -8,8 +8,11 @@ import package::realtime::bindings::{
 
 enable wgpu_ray_query;
 
-/// Maximum amount of frames a cell can live for without being queried
+/// Maximum amount of frames a cell can live for without being queried (at most 255)
 const WORLD_CACHE_CELL_LIFETIME: u32 = 10u;
+/// Lifetimes are packed into 8 bits per cell. Live cells store their lifetime plus this offset, so that the
+/// maximum lifetime is all ones and can be set with a single `atomicOr`. Dead cells store 0.
+const WORLD_CACHE_LIFE_OFFSET: u32 = 255u - WORLD_CACHE_CELL_LIFETIME;
 /// Number of slots to search for a cell
 const WORLD_CACHE_MAX_SEARCH_STEPS: u32 = 16u;
 
@@ -97,10 +100,31 @@ fn find_cell_slot(base_key: u32, checksum: u32) -> u32 {
 
 @if(!WORLD_CACHE_NON_ATOMIC_LIFE_BUFFER)
 fn reset_cell_lifetime(key: u32, cell_lifetime: u32) {
-    @if(!WORLD_CACHE_QUERY_ATOMIC_MAX_LIFETIME)
-    atomicStore(&world_cache.life[key], cell_lifetime);
-    @else
-    atomicMax(&world_cache.life[key], cell_lifetime);
+    let shift = 8u * (key % 4u);
+    var lives = atomicLoad(&world_cache.life[key / 4u]);
+
+    // Most cells were already reset by another thread this frame, so check before writing
+    @if(!WORLD_CACHE_QUERY_ATOMIC_MAX_LIFETIME) {
+        let max_life = 255u << shift;
+        if (lives & max_life) != max_life { atomicOr(&world_cache.life[key / 4u], max_life); }
+    }
+
+    @if(WORLD_CACHE_QUERY_ATOMIC_MAX_LIFETIME) {
+        let new_life = cell_lifetime + WORLD_CACHE_LIFE_OFFSET;
+        while ((lives >> shift) & 255u) < new_life {
+            let new_lives = (lives & ~(255u << shift)) | (new_life << shift);
+            let result = atomicCompareExchangeWeak(&world_cache.life[key / 4u], lives, new_lives);
+            if result.exchanged { break; }
+            lives = result.old_value;
+        }
+    }
+}
+
+/// Remaining lifetime of a live cell
+@if(!WORLD_CACHE_NON_ATOMIC_LIFE_BUFFER)
+fn get_cell_lifetime(key: u32) -> u32 {
+    let lives = atomicLoad(&world_cache.life[key / 4u]);
+    return ((lives >> (8u * (key % 4u))) & 255u) - WORLD_CACHE_LIFE_OFFSET;
 }
 
 fn get_cell_size(world_position: vec3<f32>, view_position: vec3<f32>, rng: ptr<function, u32>) -> f32 {

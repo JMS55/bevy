@@ -1,5 +1,5 @@
 import constants::WORLD_CACHE_SIZE;
-import package::realtime::world_cache_query::WORLD_CACHE_EMPTY_CELL;
+import package::realtime::world_cache_query::{WORLD_CACHE_EMPTY_CELL, WORLD_CACHE_LIFE_OFFSET};
 import package::realtime::bindings::{
     constants,
     world_cache,
@@ -15,73 +15,104 @@ struct DispatchIndirectArgs {
 
 @group(2) @binding(0) var<storage, read_write> world_cache_active_cells_dispatch: DispatchIndirectArgs;
 
-var<workgroup> w1: array<u32, 1024u>;
-var<workgroup> w2: array<u32, 1024u>;
+/// Every invocation handles the 4 consecutive cells that share a `life` element.
+const CELLS_PER_INVOCATION: u32 = 4u;
+const INVOCATIONS_PER_BLOCK: u32 = 256u;
+const BLOCK_COUNT: u32 = WORLD_CACHE_SIZE / 1024u;
+const BLOCKS_PER_INVOCATION: u32 = 1024u / INVOCATIONS_PER_BLOCK;
 
-@compute @workgroup_size(1024, 1, 1)
-fn decay_world_cache(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    var life = world_cache.life[global_id.x];
-    if life > 0u {
-        life = select(life - 1u, 0u, bool(constants.reset));
-        world_cache.life[global_id.x] = life;
+/// Lowest bit of each of the 4 lifetimes in a `life` element
+const LIFE_LOW_BITS: u32 = 0x01010101u;
 
-        if life == 0u {
-            world_cache.checksums[global_id.x] = WORLD_CACHE_EMPTY_CELL;
-            world_cache.radiance[global_id.x] = vec4(0.0);
-            world_cache.luminance_deltas[global_id.x] = 0.0;
+// Subgroups have at least 4 invocations
+var<workgroup> subgroup_sums: array<vec2<u32>, INVOCATIONS_PER_BLOCK / 4u>;
+
+struct Subgroup {
+    @builtin(subgroup_id) id: u32,
+    @builtin(subgroup_invocation_id) invocation_id: u32,
+    @builtin(subgroup_size) size: u32,
+    @builtin(num_subgroups) count: u32,
+}
+
+/// Index of the invocation in the workgroup, ordered by subgroup, so that prefix sums over it can use subgroup ops.
+/// `local_invocation_index` can't be used, as its mapping to subgroups is unspecified.
+fn scan_index(subgroup: Subgroup) -> u32 {
+    return subgroup.id * subgroup.size + subgroup.invocation_id;
+}
+
+/// Sets the lowest bit of each nonzero lifetime.
+fn nonzero_lives(lives: u32) -> u32 {
+    // Adding 127 to the low 7 bits of a lifetime carries into its high bit, unless they are all 0
+    let low_7_bits = 127u * LIFE_LOW_BITS;
+    return ((((lives & low_7_bits) + low_7_bits) | lives) >> 7u) & LIFE_LOW_BITS;
+}
+
+/// Ages all cells, and counts how many are still alive per block.
+@compute @workgroup_size(INVOCATIONS_PER_BLOCK, 1, 1)
+fn decay_world_cache(@builtin(workgroup_id) block: vec3<u32>, subgroup: Subgroup) {
+    let index = block.x * INVOCATIONS_PER_BLOCK + scan_index(subgroup);
+
+    var lives = world_cache.life[index];
+    var live = nonzero_lives(lives);
+    if live != 0u {
+        // Subtract 1 from every live cell at once
+        lives -= live;
+        var dead = live & ~nonzero_lives(lives ^ (WORLD_CACHE_LIFE_OFFSET * LIFE_LOW_BITS));
+        if bool(constants.reset) { dead = live; }
+        live &= ~dead;
+        world_cache.life[index] = lives & (live * 255u);
+
+        while dead != 0u {
+            let cell_id = index * CELLS_PER_INVOCATION + firstTrailingBit(dead) / 8u;
+            world_cache.checksums[cell_id] = WORLD_CACHE_EMPTY_CELL;
+            world_cache.radiance[cell_id] = vec4(0.0);
+            world_cache.luminance_deltas[cell_id] = 0.0;
+            dead &= dead - 1u;
         }
     }
+
+    let subgroup_live_cells = subgroupAdd(countOneBits(live));
+    if subgroup.invocation_id == 0u { subgroup_sums[subgroup.id].x = subgroup_live_cells; }
+    workgroupBarrier();
+    if subgroup.id == 0u && subgroup.invocation_id == 0u {
+        var live_cells = 0u;
+        for (var i = 0u; i < subgroup.count; i++) { live_cells += subgroup_sums[i].x; }
+        world_cache.block_cell_counts[block.x] = live_cells;
+    }
 }
 
-@compute @workgroup_size(1024, 1, 1)
-fn compact_world_cache_single_block(
-    @builtin(global_invocation_id) cell_id: vec3<u32>,
-    @builtin(local_invocation_index) t: u32,
-) {
-    if t == 0u { w1[0u] = 0u; } else { w1[t] = u32(world_cache.life[cell_id.x - 1u] != 0u); }; workgroupBarrier();
-    if t < 1u { w2[t] = w1[t]; } else { w2[t] = w1[t] + w1[t - 1u]; } workgroupBarrier();
-    if t < 2u { w1[t] = w2[t]; } else { w1[t] = w2[t] + w2[t - 2u]; } workgroupBarrier();
-    if t < 4u { w2[t] = w1[t]; } else { w2[t] = w1[t] + w1[t - 4u]; } workgroupBarrier();
-    if t < 8u { w1[t] = w2[t]; } else { w1[t] = w2[t] + w2[t - 8u]; } workgroupBarrier();
-    if t < 16u { w2[t] = w1[t]; } else { w2[t] = w1[t] + w1[t - 16u]; } workgroupBarrier();
-    if t < 32u { w1[t] = w2[t]; } else { w1[t] = w2[t] + w2[t - 32u]; } workgroupBarrier();
-    if t < 64u { w2[t] = w1[t]; } else { w2[t] = w1[t] + w1[t - 64u]; } workgroupBarrier();
-    if t < 128u { w1[t] = w2[t]; } else { w1[t] = w2[t] + w2[t - 128u]; } workgroupBarrier();
-    if t < 256u { w2[t] = w1[t]; } else { w2[t] = w1[t] + w1[t - 256u]; } workgroupBarrier();
-    if t < 512u { world_cache.a[cell_id.x] = w2[t]; } else { world_cache.a[cell_id.x] = w2[t] + w2[t - 512u]; }
-}
+/// Writes out the live cells in ascending order. Every workgroup sums the counts of all earlier
+/// blocks itself, which is cheaper than another dispatch to scan them.
+@compute @workgroup_size(INVOCATIONS_PER_BLOCK, 1, 1)
+fn compact_world_cache(@builtin(workgroup_id) block: vec3<u32>, subgroup: Subgroup) {
+    let invocation = scan_index(subgroup);
+    let index = block.x * INVOCATIONS_PER_BLOCK + invocation;
+    var live = nonzero_lives(world_cache.life[index]);
 
-@compute @workgroup_size(1024, 1, 1)
-fn compact_world_cache_blocks(@builtin(local_invocation_index) t: u32) {
-    let block_count = WORLD_CACHE_SIZE / 1024u;
-    if t == 0u || t >= block_count { w1[t] = 0u; } else { w1[t] = world_cache.a[t * 1024u - 1u] + u32(world_cache.life[t * 1024u - 1u] != 0u); }; workgroupBarrier();
-    if t < 1u { w2[t] = w1[t]; } else { w2[t] = w1[t] + w1[t - 1u]; } workgroupBarrier();
-    if t < 2u { w1[t] = w2[t]; } else { w1[t] = w2[t] + w2[t - 2u]; } workgroupBarrier();
-    if t < 4u { w2[t] = w1[t]; } else { w2[t] = w1[t] + w1[t - 4u]; } workgroupBarrier();
-    if t < 8u { w1[t] = w2[t]; } else { w1[t] = w2[t] + w2[t - 8u]; } workgroupBarrier();
-    if t < 16u { w2[t] = w1[t]; } else { w2[t] = w1[t] + w1[t - 16u]; } workgroupBarrier();
-    if t < 32u { w1[t] = w2[t]; } else { w1[t] = w2[t] + w2[t - 32u]; } workgroupBarrier();
-    if t < 64u { w2[t] = w1[t]; } else { w2[t] = w1[t] + w1[t - 64u]; } workgroupBarrier();
-    if t < 128u { w1[t] = w2[t]; } else { w1[t] = w2[t] + w2[t - 128u]; } workgroupBarrier();
-    if t < 256u { w2[t] = w1[t]; } else { w2[t] = w1[t] + w1[t - 256u]; } workgroupBarrier();
-    if t >= block_count { return; }
-    if t < 512u { world_cache.b[t] = w2[t]; } else { world_cache.b[t] = w2[t] + w2[t - 512u]; }
-}
-
-@compute @workgroup_size(1024, 1, 1)
-fn compact_world_cache_write_active_cells(
-    @builtin(global_invocation_id) cell_id: vec3<u32>,
-    @builtin(workgroup_id) workgroup_id: vec3<u32>,
-) {
-    let compacted_index = world_cache.a[cell_id.x] + world_cache.b[workgroup_id.x];
-    let cell_active = world_cache.life[cell_id.x] != 0u;
-
-    if cell_active {
-        world_cache.active_cell_indices[compacted_index] = cell_id.x;
+    // x: live cells in this block, y: live cells in earlier blocks
+    var live_cells = vec2(countOneBits(live), 0u);
+    for (var i = 0u; i < BLOCKS_PER_INVOCATION; i++) {
+        let other_block = invocation * BLOCKS_PER_INVOCATION + i;
+        if other_block < block.x { live_cells.y += world_cache.block_cell_counts[other_block]; }
     }
 
-    if cell_id.x == WORLD_CACHE_SIZE - 1u {
-        let active_cell_count = compacted_index + u32(cell_active);
+    var compacted_index = subgroupExclusiveAdd(live_cells.x);
+    let subgroup_sum = subgroupAdd(live_cells);
+    if subgroup.invocation_id == 0u { subgroup_sums[subgroup.id] = subgroup_sum; }
+    workgroupBarrier();
+    for (var i = 0u; i < subgroup.count; i++) {
+        if i < subgroup.id { compacted_index += subgroup_sums[i].x; }
+        compacted_index += subgroup_sums[i].y;
+    }
+
+    while live != 0u {
+        world_cache.active_cell_indices[compacted_index] = index * CELLS_PER_INVOCATION + firstTrailingBit(live) / 8u;
+        live &= live - 1u;
+        compacted_index += 1u;
+    }
+
+    if block.x == BLOCK_COUNT - 1u && invocation == INVOCATIONS_PER_BLOCK - 1u {
+        let active_cell_count = compacted_index;
         let previous_active_cell_count = world_cache.active_cells_count;
         world_cache.active_cells_count = active_cell_count;
 

@@ -4,7 +4,7 @@ import bevy_render::maths::PI;
 import package::realtime::light_candidates::{generate_directional_light_candidate, generate_local_light_candidate, light_candidate_split, local_light_candidate, LightCandidate, NO_LIGHT_TILE_SLOT};
 import package::scene::sampling::{area_to_solid_angle_pdf, calculate_resolved_light_contribution, emissive_light_area_pdf, local_light_count, power_heuristic, ResolvedLightSample, trace_visibility, sample_environment_map_light};
 import package::scene::bindings::{trace_ray, resolve_ray_hit_full, RAY_T_MIN};
-import package::realtime::world_cache_query::query_world_cache;
+import package::realtime::world_cache_query::{get_cell_lifetime, query_world_cache};
 import package::realtime::bindings::{
     view,
     constants,
@@ -153,7 +153,7 @@ fn trace_gi_ray(world_position: vec3<f32>, world_normal: vec3<f32>, cell_index: 
     }
 
     if ray.front_face || ray_hit.double_sided {
-        let cell_life = atomicLoad(&world_cache.life[cell_index]);
+        let cell_life = get_cell_lifetime(cell_index);
         let cached_radiance = query_world_cache(ray_hit.world_position, ray_hit.geometric_world_normal, view.world_position, cell_life, rng);
         radiance += ray_hit.material.base_color * cached_radiance;
     }

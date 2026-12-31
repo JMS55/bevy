@@ -1,17 +1,27 @@
 import constants::WORLD_CACHE_SIZE;
+import bevy_pbr::render::rgb9e5::rgb9e5_to_vec3_;
 import bevy_pbr::render::utils::{rand_f, rand_vec2f};
 import bevy_render::maths::orthonormalize;
+import bevy_render::utils::octahedral_encode;
 import package::realtime::bindings::{
     world_cache,
     constants,
+    WORLD_CACHE_BUCKET_SIZE,
+    WORLD_CACHE_RADIANCE_SCALE,
 };
 
 enable wgpu_ray_query;
 
 /// Maximum amount of frames a cell can live for without being queried
 const WORLD_CACHE_CELL_LIFETIME: u32 = 10u;
-/// Number of slots to search for a cell
-const WORLD_CACHE_MAX_SEARCH_STEPS: u32 = 16u;
+/// Number of slots to search for a cell. Slots past the first bucket are only used when all earlier buckets are full.
+const WORLD_CACHE_MAX_SEARCH_STEPS: u32 = 64u;
+/// log2 of the width in cells of the groups that share a bucket
+const WORLD_CACHE_GROUP_BITS: u32 = 1u;
+/// log2 of the width in groups of the regions that are stored next to each other
+const WORLD_CACHE_REGION_BITS: u32 = 2u;
+/// Slots per region
+const WORLD_CACHE_REGION_SIZE: u32 = WORLD_CACHE_BUCKET_SIZE << (2u * WORLD_CACHE_REGION_BITS);
 
 /// Marker value for an empty cell
 const WORLD_CACHE_EMPTY_CELL: u32 = 0u;
@@ -37,10 +47,11 @@ fn query_world_cache(world_position: vec3<f32>, world_normal: vec3<f32>, view_po
     let jittered_key = find_cell_slot(
         compute_key(jittered_position_quantized, world_normal_quantized, jittered_cell_size),
         compute_checksum(jittered_position_quantized, world_normal_quantized, jittered_cell_size),
+        false,
     );
     if jittered_key != WORLD_CACHE_CELL_NOT_FOUND {
         reset_cell_lifetime(jittered_key, cell_lifetime);
-        return world_cache.radiance[jittered_key].rgb;
+        return get_cell_radiance(jittered_key);
     }
 }
 
@@ -48,51 +59,67 @@ fn query_world_cache(world_position: vec3<f32>, world_normal: vec3<f32>, view_po
     let base_key = compute_key(world_position_quantized, world_normal_quantized, cell_size);
     let checksum = compute_checksum(world_position_quantized, world_normal_quantized, cell_size);
 
-    let key = find_cell_slot(base_key, checksum);
+    let key = find_cell_slot(base_key, checksum, true);
     if key != WORLD_CACHE_CELL_NOT_FOUND {
         // Cache entry already exists - get radiance
         reset_cell_lifetime(key, cell_lifetime);
-        return world_cache.radiance[key].rgb;
+        return get_cell_radiance(key);
     }
 
     // Not found - insert into the first empty slot
     for (var i = 0u; i < WORLD_CACHE_MAX_SEARCH_STEPS; i++) {
-        let key = wrap_key(base_key + i);
-        let existing_checksum = atomicLoad(&world_cache.checksums[key]);
+        let key = search_slot(base_key, i);
+        let existing_checksum = atomicLoad(&world_cache.buckets[key / WORLD_CACHE_BUCKET_SIZE].checksums[key % WORLD_CACHE_BUCKET_SIZE]);
         if existing_checksum == checksum {
             // find_cell_slot didn't find this cell, but another thread has since inserted it
             reset_cell_lifetime(key, cell_lifetime);
-            return world_cache.radiance[key].rgb;
+            return get_cell_radiance(key);
         }
         if existing_checksum != WORLD_CACHE_EMPTY_CELL { continue; }
 
-        let cas = atomicCompareExchangeWeak(&world_cache.checksums[key], WORLD_CACHE_EMPTY_CELL, checksum);
+        let cas = atomicCompareExchangeWeak(&world_cache.buckets[key / WORLD_CACHE_BUCKET_SIZE].checksums[key % WORLD_CACHE_BUCKET_SIZE], WORLD_CACHE_EMPTY_CELL, checksum);
         if cas.exchanged {
             // Cell is empty - initialize it
             reset_cell_lifetime(key, cell_lifetime);
-            world_cache.geometry_data[key].world_position = world_position;
-            world_cache.geometry_data[key].world_normal = world_normal;
+            world_cache.cells[key].world_position = world_position;
+            world_cache.cells[key].world_normal = pack2x16unorm(octahedral_encode(world_normal));
             return vec3(0.0);
         }
         if cas.old_value == checksum {
             // Another thread inserted the same cell first
             reset_cell_lifetime(key, cell_lifetime);
-            return world_cache.radiance[key].rgb;
+            return get_cell_radiance(key);
         }
     }
 
     return vec3(0.0);
 }
 
+/// Without `search_all_buckets`, the search stops at the first bucket with an empty slot. That's faster, but misses the
+/// cell if it was inserted while that bucket was full.
 @if(!WORLD_CACHE_NON_ATOMIC_LIFE_BUFFER)
-fn find_cell_slot(base_key: u32, checksum: u32) -> u32 {
+fn find_cell_slot(base_key: u32, checksum: u32, search_all_buckets: bool) -> u32 {
+    var has_empty_slot = false;
     for (var i = 0u; i < WORLD_CACHE_MAX_SEARCH_STEPS; i++) {
-        let key = wrap_key(base_key + i);
-        if atomicLoad(&world_cache.checksums[key]) == checksum {
-            return key;
-        }
+        let key = search_slot(base_key, i);
+        let existing_checksum = atomicLoad(&world_cache.buckets[key / WORLD_CACHE_BUCKET_SIZE].checksums[key % WORLD_CACHE_BUCKET_SIZE]);
+        if existing_checksum == checksum { return key; }
+
+        has_empty_slot |= existing_checksum == WORLD_CACHE_EMPTY_CELL;
+        let is_end_of_bucket = (i + 1u) % WORLD_CACHE_BUCKET_SIZE == 0u;
+        if is_end_of_bucket && has_empty_slot && !search_all_buckets { break; }
     }
     return WORLD_CACHE_CELL_NOT_FOUND;
+}
+
+/// `base_key` is the first slot of a bucket. Later buckets are each in a different region.
+fn search_slot(base_key: u32, i: u32) -> u32 {
+    return (base_key ^ ((i / WORLD_CACHE_BUCKET_SIZE) * WORLD_CACHE_REGION_SIZE)) + i % WORLD_CACHE_BUCKET_SIZE;
+}
+
+@if(!WORLD_CACHE_NON_ATOMIC_LIFE_BUFFER)
+fn get_cell_radiance(key: u32) -> vec3<f32> {
+    return rgb9e5_to_vec3_(world_cache.buckets[key / WORLD_CACHE_BUCKET_SIZE].radiance[key % WORLD_CACHE_BUCKET_SIZE]) * WORLD_CACHE_RADIANCE_SCALE;
 }
 
 @if(!WORLD_CACHE_NON_ATOMIC_LIFE_BUFFER)
@@ -119,15 +146,25 @@ fn quantize_normal(world_normal: vec3<f32>) -> vec3<f32> {
     return floor(world_normal + 0.0001);
 }
 
+/// Returns the first slot of the bucket that a cell belongs to.
+///
+/// Neighboring pixels tend to query neighboring cells, so nearby cells are kept close together in memory. Groups of 2x2x2
+/// cells share a bucket, and regions of 4x4x4 groups are spread over 16 consecutive buckets.
 fn compute_key(world_position: vec3<u32>, world_normal: vec3<u32>, cell_size: f32) -> u32 {
-    var key = pcg_hash(world_position.x);
-    key = pcg_hash(key + world_position.y);
-    key = pcg_hash(key + world_position.z);
+    let cell = vec3<i32>(bitcast<vec3<f32>>(world_position));
+    let region = bitcast<vec3<u32>>(cell >> vec3(WORLD_CACHE_GROUP_BITS + WORLD_CACHE_REGION_BITS));
+    var key = pcg_hash(region.x);
+    key = pcg_hash(key + region.y);
+    key = pcg_hash(key + region.z);
     key = pcg_hash(key + world_normal.x);
     key = pcg_hash(key + world_normal.y);
     key = pcg_hash(key + world_normal.z);
     key = pcg_hash(key + bitcast<u32>(cell_size));
-    return wrap_key(key);
+
+    // Groups on the same axis-aligned surface all get different buckets
+    let group = bitcast<vec3<u32>>(cell >> vec3(WORLD_CACHE_GROUP_BITS)) & vec3((1u << WORLD_CACHE_REGION_BITS) - 1u);
+    let bucket = (group.x ^ group.z) | ((group.y ^ group.z) << WORLD_CACHE_REGION_BITS);
+    return (wrap_key(key) & ~(WORLD_CACHE_REGION_SIZE - 1u)) | (bucket * WORLD_CACHE_BUCKET_SIZE);
 }
 
 fn compute_checksum(world_position: vec3<u32>, world_normal: vec3<u32>, cell_size: f32) -> u32 {

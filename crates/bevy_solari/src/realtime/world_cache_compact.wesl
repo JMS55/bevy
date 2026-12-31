@@ -3,6 +3,7 @@ import package::realtime::world_cache_query::WORLD_CACHE_EMPTY_CELL;
 import package::realtime::bindings::{
     constants,
     world_cache,
+    WORLD_CACHE_BUCKET_SIZE,
 };
 
 enable wgpu_ray_query;
@@ -26,9 +27,10 @@ fn decay_world_cache(@builtin(global_invocation_id) global_id: vec3<u32>) {
         world_cache.life[global_id.x] = life;
 
         if life == 0u {
-            world_cache.checksums[global_id.x] = WORLD_CACHE_EMPTY_CELL;
-            world_cache.radiance[global_id.x] = vec4(0.0);
-            world_cache.luminance_deltas[global_id.x] = 0.0;
+            world_cache.buckets[global_id.x / WORLD_CACHE_BUCKET_SIZE].checksums[global_id.x % WORLD_CACHE_BUCKET_SIZE] = WORLD_CACHE_EMPTY_CELL;
+            world_cache.buckets[global_id.x / WORLD_CACHE_BUCKET_SIZE].radiance[global_id.x % WORLD_CACHE_BUCKET_SIZE] = 0u;
+            world_cache.cells[global_id.x].radiance = vec3(0.0);
+            world_cache.cells[global_id.x].sample_count_and_luminance_delta = 0u;
         }
     }
 }

@@ -1,12 +1,14 @@
 import bevy_core_pipeline::tonemapping::tonemapping_luminance as luminance;
+import bevy_pbr::render::rgb9e5::vec3_to_rgb9e5_;
 import bevy_pbr::render::utils::sample_cosine_hemisphere;
 import bevy_render::maths::PI;
+import bevy_render::utils::octahedral_decode;
 import package::realtime::light_candidates::{light_candidate_split, sample_light_ris};
 import package::scene::bsdf::{Bsdf, LobeProbabilities, LobeStrengths};
 import package::scene::light_sampling::{emissive_light_solid_angle_pdf, power_heuristic, trace_visibility, sample_environment_map_light};
 import package::scene::bindings::{light_counts, trace_ray, resolve_ray_hit_full, RAY_T_MIN};
 import package::realtime::world_cache_query::query_world_cache;
-import package::realtime::bindings::{view, constants, world_cache};
+import package::realtime::bindings::{view, constants, world_cache, WORLD_CACHE_BUCKET_SIZE, WORLD_CACHE_RADIANCE_SCALE};
 
 enable wgpu_ray_query;
 
@@ -21,32 +23,37 @@ fn update_world_cache(@builtin(workgroup_id) workgroup_id: vec3<u32>, @builtin(g
     if active_cell_id == NO_ACTIVE_CELL { return; }
 
     let cell_index = world_cache.active_cell_indices[active_cell_id];
-    let geometry_data = world_cache.geometry_data[cell_index];
+    let world_position = world_cache.cells[cell_index].world_position;
+    let world_normal = octahedral_decode(unpack2x16unorm(world_cache.cells[cell_index].world_normal));
     var rng = cell_index + constants.frame_rng;
 
     // Direct light
-    var new_radiance = sample_random_light_ris(geometry_data.world_position, geometry_data.world_normal, workgroup_id.xy, &rng);
+    var new_radiance = sample_random_light_ris(world_position, world_normal, workgroup_id.xy, &rng);
 
     // Indirect light
-    new_radiance += trace_gi_ray(geometry_data.world_position, geometry_data.world_normal, cell_index, &rng);
+    new_radiance += trace_gi_ray(world_position, world_normal, cell_index, &rng);
 
     // Blend the new sample into the cell
-    let old_radiance = world_cache.radiance[cell_index];
-    let luminance_delta = world_cache.luminance_deltas[cell_index];
+    let old_radiance = world_cache.cells[cell_index].radiance;
+    let sample_count_and_luminance_delta = unpack2x16float(world_cache.cells[cell_index].sample_count_and_luminance_delta);
+    let luminance_delta = sample_count_and_luminance_delta.y * WORLD_CACHE_RADIANCE_SCALE;
 
     // https://bsky.app/profile/gboisse.bsky.social/post/3m5blga3ftk2a
-    let sample_count = min(old_radiance.a + 1.0, constants.world_cache_max_temporal_samples);
+    let sample_count = min(sample_count_and_luminance_delta.x + 1.0, constants.world_cache_max_temporal_samples);
     let frames_between_updates = ceil(f32(world_cache.active_cells_count) / f32(constants.world_cache_max_cell_updates_per_frame));
     let trend = abs(luminance_delta) * min(16.0 / frames_between_updates, 8.0);
-    let alpha = trend / max(luminance(old_radiance.rgb), 0.001);
+    let alpha = trend / max(luminance(old_radiance), 0.001);
     let max_sample_count = mix(constants.world_cache_max_temporal_samples, 1.0, pow(saturate(alpha), 1.0 / 8.0));
     let blend_amount = max(1.0 / min(sample_count, max_sample_count), saturate(frames_between_updates / constants.world_cache_max_temporal_samples));
 
-    let blended_radiance = mix(old_radiance.rgb, new_radiance, blend_amount);
-    let blended_luminance_delta = mix(luminance_delta, luminance(blended_radiance) - luminance(old_radiance.rgb), 1.0 / 8.0);
+    let blended_radiance = mix(old_radiance, new_radiance, blend_amount);
+    let blended_luminance_delta = mix(luminance_delta, luminance(blended_radiance) - luminance(old_radiance), 1.0 / 8.0);
 
-    world_cache.radiance[cell_index] = vec4(blended_radiance, sample_count);
-    world_cache.luminance_deltas[cell_index] = blended_luminance_delta;
+    // Clamp to the range of f16
+    let packed_luminance_delta = clamp(blended_luminance_delta / WORLD_CACHE_RADIANCE_SCALE, -65504.0, 65504.0);
+    world_cache.cells[cell_index].radiance = blended_radiance;
+    world_cache.cells[cell_index].sample_count_and_luminance_delta = pack2x16float(vec2(sample_count, packed_luminance_delta));
+    world_cache.buckets[cell_index / WORLD_CACHE_BUCKET_SIZE].radiance[cell_index % WORLD_CACHE_BUCKET_SIZE] = vec3_to_rgb9e5_(blended_radiance / WORLD_CACHE_RADIANCE_SCALE);
 }
 
 const NO_ACTIVE_CELL = 0xFFFFFFFFu;

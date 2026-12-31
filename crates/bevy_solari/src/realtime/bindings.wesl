@@ -117,23 +117,37 @@ fn empty_reservoir() -> Reservoir {
     );
 }
 
-struct WorldCacheGeometryData {
-    world_position: vec3<f32>,
-    padding_a: u32,
-    world_normal: vec3<f32>,
-    padding_b: u32,
+/// The parts of a cell that are read by every query, for 8 cells. 64 bytes, so that finding a cell and reading its
+/// radiance usually only touches a single cache line.
+struct WorldCacheBucket {
+    checksums: array<atomic<u32>, WORLD_CACHE_BUCKET_SIZE>,
+    /// rgb9e5 copy of `WorldCacheCell::radiance`, see `WORLD_CACHE_RADIANCE_SCALE`
+    radiance: array<u32, WORLD_CACHE_BUCKET_SIZE>,
 }
+
+/// Data that's only used when updating a cell.
+struct WorldCacheCell {
+    world_position: vec3<f32>,
+    /// Octahedral, 2x unorm16
+    world_normal: u32,
+    radiance: vec3<f32>,
+    /// 2x f16, with the luminance delta divided by `WORLD_CACHE_RADIANCE_SCALE`
+    sample_count_and_luminance_delta: u32,
+}
+
+/// Cells per `WorldCacheBucket`
+const WORLD_CACHE_BUCKET_SIZE: u32 = 8u;
+/// Radiance isn't exposed, so scale it down to fit bright scenes into the range of rgb9e5 and f16
+const WORLD_CACHE_RADIANCE_SCALE: f32 = 256.0;
 
 /// Keep in sync with the packed world-cache layout constants in `prepare.rs`.
 struct WorldCache {
-    checksums: array<atomic<u32>, WORLD_CACHE_SIZE>,
+    buckets: array<WorldCacheBucket, WORLD_CACHE_SIZE / WORLD_CACHE_BUCKET_SIZE>,
     @if(WORLD_CACHE_NON_ATOMIC_LIFE_BUFFER)
     life: array<u32, WORLD_CACHE_SIZE>,
     @else
     life: array<atomic<u32>, WORLD_CACHE_SIZE>,
-    radiance: array<vec4<f32>, WORLD_CACHE_SIZE>,
-    geometry_data: array<WorldCacheGeometryData, WORLD_CACHE_SIZE>,
-    luminance_deltas: array<f32, WORLD_CACHE_SIZE>,
+    cells: array<WorldCacheCell, WORLD_CACHE_SIZE>,
     a: array<u32, WORLD_CACHE_SIZE>,
     b: array<u32, WORLD_CACHE_SIZE / 1024u>,
     active_cell_indices: array<u32, WORLD_CACHE_SIZE>,

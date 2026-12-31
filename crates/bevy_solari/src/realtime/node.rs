@@ -43,9 +43,7 @@ pub struct SolariLightingPipelines {
     #[cfg(all(feature = "dlss", not(feature = "force_disable_dlss")))]
     bind_group_layout_resolve_dlss_rr_textures: BindGroupLayoutDescriptor,
     decay_world_cache_pipeline: CachedComputePipelineId,
-    compact_world_cache_single_block_pipeline: CachedComputePipelineId,
-    compact_world_cache_blocks_pipeline: CachedComputePipelineId,
-    compact_world_cache_write_active_cells_pipeline: CachedComputePipelineId,
+    compact_world_cache_pipeline: CachedComputePipelineId,
     update_world_cache_pipeline: CachedComputePipelineId,
     update_world_cache_force_opaque_pipeline: CachedComputePipelineId,
     presample_light_tiles_pipeline: CachedComputePipelineId,
@@ -182,9 +180,7 @@ pub fn solari_lighting(
 
     let (
         Some(decay_world_cache_pipeline),
-        Some(compact_world_cache_single_block_pipeline),
-        Some(compact_world_cache_blocks_pipeline),
-        Some(compact_world_cache_write_active_cells_pipeline),
+        Some(compact_world_cache_pipeline),
         Some(update_world_cache_pipeline),
         Some(presample_light_tiles_pipeline),
         Some(initial_pipeline),
@@ -196,10 +192,7 @@ pub fn solari_lighting(
         Some(previous_view_uniforms_binding),
     ) = (
         pipeline_cache.get_compute_pipeline(pipelines.decay_world_cache_pipeline),
-        pipeline_cache.get_compute_pipeline(pipelines.compact_world_cache_single_block_pipeline),
-        pipeline_cache.get_compute_pipeline(pipelines.compact_world_cache_blocks_pipeline),
-        pipeline_cache
-            .get_compute_pipeline(pipelines.compact_world_cache_write_active_cells_pipeline),
+        pipeline_cache.get_compute_pipeline(pipelines.compact_world_cache_pipeline),
         pipeline_cache.get_compute_pipeline(update_world_cache_pipeline_id),
         pipeline_cache.get_compute_pipeline(pipelines.presample_light_tiles_pipeline),
         pipeline_cache.get_compute_pipeline(initial_pipeline_id),
@@ -367,13 +360,7 @@ pub fn solari_lighting(
     pass.set_pipeline(decay_world_cache_pipeline);
     pass.dispatch_workgroups((WORLD_CACHE_SIZE / 1024) as u32, 1, 1);
 
-    pass.set_pipeline(compact_world_cache_single_block_pipeline);
-    pass.dispatch_workgroups((WORLD_CACHE_SIZE / 1024) as u32, 1, 1);
-
-    pass.set_pipeline(compact_world_cache_blocks_pipeline);
-    pass.dispatch_workgroups(1, 1, 1);
-
-    pass.set_pipeline(compact_world_cache_write_active_cells_pipeline);
+    pass.set_pipeline(compact_world_cache_pipeline);
     pass.dispatch_workgroups((WORLD_CACHE_SIZE / 1024) as u32, 1, 1);
 
     pass.set_bind_group(2, None, &[]);
@@ -587,25 +574,9 @@ pub fn init_solari_lighting_pipelines(
             ExtraBindGroup::WorldCacheDispatch,
             vec![],
         ),
-        compact_world_cache_single_block_pipeline: create_pipeline(
-            "solari_lighting_compact_world_cache_single_block_pipeline",
-            "compact_world_cache_single_block",
-            load_embedded_asset!(asset_server.as_ref(), "world_cache_compact.wesl"),
-            false,
-            ExtraBindGroup::WorldCacheDispatch,
-            vec![],
-        ),
-        compact_world_cache_blocks_pipeline: create_pipeline(
-            "solari_lighting_compact_world_cache_blocks_pipeline",
-            "compact_world_cache_blocks",
-            load_embedded_asset!(asset_server.as_ref(), "world_cache_compact.wesl"),
-            false,
-            ExtraBindGroup::WorldCacheDispatch,
-            vec![],
-        ),
-        compact_world_cache_write_active_cells_pipeline: create_pipeline(
-            "solari_lighting_compact_world_cache_write_active_cells_pipeline",
-            "compact_world_cache_write_active_cells",
+        compact_world_cache_pipeline: create_pipeline(
+            "solari_lighting_compact_world_cache_pipeline",
+            "compact_world_cache",
             load_embedded_asset!(asset_server.as_ref(), "world_cache_compact.wesl"),
             false,
             ExtraBindGroup::WorldCacheDispatch,
